@@ -1,0 +1,18 @@
+{
+    "name": "signetsentry/signet",
+    "type": "library",
+    "description": "Signet server SDK for PHP: device risk, identity verification, fraud checks and webhooks from your server.",
+    "keywords": ["signet", "fraud", "risk", "identity", "kyc", "verification", "webhooks"],
+    "homepage": "https://signetsentry.com/guide",
+    "license": "MIT",
+    "require": {
+        "php": ">=7.4",
+        "ext-json": "*"
+    },
+    "suggest": {
+        "ext-curl": "Sends requests with cURL; without it the SDK uses PHP streams."
+    },
+    "autoload": {
+        "files": ["src/Signet.php"]
+    }
+}
