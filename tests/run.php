@@ -804,7 +804,7 @@ check('workflow sample: JSON by default', $sample->workflowSample('wf_1')['objec
 check('workflow sample: the zip as bytes', $sample->workflowSample('wf_1', ['format' => 'zip', 'language' => 'php']) === $zipBytes
     && $zipSent[1][1] === '/v1/workflows/wf_1/sample?format=zip&language=php' && in_array('Accept: application/zip', $zipSent[1][2], true));
 check('workflow sample: format json asked for', $sample->workflowSample('wf_1', ['format' => 'json'])['object'] === 'workflow_sample' && $zipSent[2][1] === '/v1/workflows/wf_1/sample?format=json');
-check('version: 1.4.0', Client::VERSION === '1.4.0');
+check('version: 1.4.1', Client::VERSION === '1.4.1');
 
 // Both transports (cURL, and PHP streams with cURL turned off) against a local server.
 $router = tempnam(sys_get_temp_dir(), 'signet-php-test');
