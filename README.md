@@ -16,4 +16,18 @@ if ($v['decision'] === 'deny') { http_response_code(403); exit; }
 Errors are `\Signet\SignetException` with `status`, `errorCode`, `param`, `requestId` and `retryable`. Calls that are safe to repeat are
 retried twice by default, and every POST carries an idempotency key. Guides and the full list of calls: https://signetsentry.com/guide.
 
+## Step up on review
+
+Pass the workflow (a `wf_` id) as `$verifyWorkflow`, the constructor's last argument, and, instead of refusing a review, ask the customer
+to verify. In the browser, send the request with `Signet.send` (same arguments as `fetch`): it opens the verification and sends the
+request again with the proof.
+
+```php
+$proof = $_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null;
+if ($v['decision'] === 'review' && !$signet->checkStepUp($proof, $sessionId)) {
+    http_response_code(403); header('Content-Type: application/problem+json'); header('Cache-Control: no-store');
+    exit(json_encode($signet->stepUp($sessionId, $accountId)->toProblem()));
+}
+```
+
 MIT License.
