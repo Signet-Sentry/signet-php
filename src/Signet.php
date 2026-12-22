@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.0.0';
+    public const VERSION = '2.1.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -401,6 +401,12 @@ final class Client
     public function deleteBankLink(string $linkId): array
     {
         return $this->send('DELETE', self::idPath('/v1/bank/links', $linkId), null);
+    }
+
+    /** A payment to or from a checked account came back. Fields: fingerprint (from its check) or link_id; code: R02, R03, R04, R05, R16, R20 or R29; returned_at. Free. */
+    public function reportBankReturn(array $return): array
+    {
+        return $this->send('POST', '/v1/bank/returns', self::given($return));
     }
 
     /**
