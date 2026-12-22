@@ -55,9 +55,9 @@ final class Risk
 
     /**
      * One risk score from 0 to 100 over the results of the services you called. Name the results Signet keeps (['type' => 'session', 'id' => ...],
-     * also verification, photo_proof, transaction, bank_link, recovery, workflow_session, and trusted_device with account_id) and send back the
+     * also verification, photo_proof, transaction, bank_link, recovery, run, and trusted_device with user_id) and send back the
      * others (['type' => 'email', 'decision' => ..., 'risk_score' => ...], also shield, phone, link, promo, bank). $settings: base (0.15 to 0.5)
-     * and emphasis (['email' => 'low']). Returns ['score' => ..., 'level' => ..., 'range' => [...], 'contributions' => [...], ...].
+     * and emphasis (['email' => 'low']). Returns ['risk_score' => ..., 'risk_level' => ..., 'range' => [...], 'contributions' => [...], ...].
      */
     public function create(array $evidence, array $settings = []): array
     {
@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '1.5.0';
+    public const VERSION = '2.0.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -92,13 +92,20 @@ final class Client
     /** @var array<string,float> Proofs this process accepted, until they would be too old anyway: a proof opens one request. */
     private static array $usedProofs = [];
     private const PROOF_LIFE = 600;
+    /** The kept connection ($reuseConnections), shared with the clones withIdempotencyKey makes; null when off. */
+    private ?\stdClass $kept;
+    /** How long an idle connection is kept, in seconds: less than the other side keeps it open. */
+    private const KEPT_SECONDS = 90;
 
     /**
      * $maxRetries: how many times a call is tried again when that is safe (no answer, 5xx, 429 with Retry-After); 0 for never.
      * $retryDelay: the first wait before trying again, in seconds; it doubles each time.
      * $verifyWorkflow: the workflow (wf_...) a customer completes when you ask for verification on a review (stepUp, checkStepUp).
+     * $reuseConnections: true keeps the HTTPS connection open for the next call (off by default; needs cURL; no effect with your own
+     * $transport). Keep one client; close() closes what it holds. If you fork, make the client after the fork, or call close() before it:
+     * a child that holds a copy of the connection can end it under the parent.
      */
-    public function __construct(string $secretKey, string $baseUrl = 'https://signetsentry.com', ?string $profile = null, float $timeout = 8.0, ?callable $transport = null, int $maxRetries = 2, float $retryDelay = 0.5, ?string $verifyWorkflow = null)
+    public function __construct(string $secretKey, string $baseUrl = 'https://signetsentry.com', ?string $profile = null, float $timeout = 8.0, ?callable $transport = null, int $maxRetries = 2, float $retryDelay = 0.5, ?string $verifyWorkflow = null, bool $reuseConnections = false)
     {
         if ($secretKey === '') {
             throw new \InvalidArgumentException('Signet: secret key is required (sk_live_... or sk_test_...)');
@@ -111,7 +118,19 @@ final class Client
         $this->maxRetries = $maxRetries;
         $this->retryDelay = $retryDelay;
         $this->verifyWorkflow = $verifyWorkflow;
-        $this->risk = new Risk(fn(array $body): array => $this->send('POST', '/v1/risk', $body));
+        $this->kept = $reuseConnections ? (object)['share' => null, 'pid' => 0, 'since' => 0] : null;
+        $this->risk = $this->riskOfCopy();
+    }
+
+    /**
+     * risk, sending with a copy of this client: a closure that held the client itself would be a cycle, and a dropped client would keep
+     * its connection until PHP collects cycles.
+     */
+    private function riskOfCopy(): Risk
+    {
+        $sender = clone $this;
+        unset($sender->risk);
+        return new Risk(static fn(array $body): array => $sender->send('POST', '/v1/risk', $body));
     }
 
     /**
@@ -125,51 +144,65 @@ final class Client
         }
         $other = clone $this;
         $other->idempotencyKey = $key;
-        $other->risk = new Risk(fn(array $body): array => $other->send('POST', '/v1/risk', $body));
+        $other->risk = $other->riskOfCopy();
         return $other;
     }
 
+    /** Closes the connection $reuseConnections kept. The client still works: a later call opens a new one. */
+    public function close(): void
+    {
+        if ($this->kept !== null) {
+            $this->forget();
+        }
+    }
+
     /**
-     * Ask for a verdict. $options: event, ip, user_agent, account_id, email, amount, currency, profile, payment_hash.
-     * Pass the end user's ip and user_agent as your server saw them. Returns ['decision' => 'allow'|'review'|'deny', 'risk_score' => ..., ...].
+     * Ask for a verdict on a session (POST /v1/sessions/{sessionId}) and keep the answer, which session() then reads. $options: event, ip,
+     * user_agent, user_id, email, amount, currency, profile, payment_hash, transaction_id, receipt_id. Pass the end user's ip and
+     * user_agent as your server saw them. With email and no user_id, the answer's user_id is the one derived from it.
+     * Returns ['decision' => 'allow'|'review'|'deny', 'risk_score' => ..., ...].
      */
     public function assess(string $sessionId, array $options = []): array
     {
-        if ($sessionId === '') {
-            throw new \InvalidArgumentException('Signet: session id is required');
-        }
-        $body = array_merge(['session_id' => $sessionId], $options);
+        $body = self::given($options);
         if (!isset($body['profile']) && $this->profile !== null) {
             $body['profile'] = $this->profile;
         }
-        return $this->send('POST', '/v1/assess', array_filter($body, static fn($v) => $v !== null));
+        return $this->send('POST', self::idPath('/v1/sessions', $sessionId), $body);
     }
 
     /**
      * Report the outcome: 'fraud' (chargeback, abuse) or 'legit'; a completed workflow session also takes 'chargeback' and 'confirmed_fraud'.
-     * Powers accuracy reports and suggested scores. $about: a session id, or ['visitor_id' => ...] or ['workflow_session_id' => ...]
-     * (or ['session_id' => ...]).
+     * Powers accuracy reports and suggested scores. $about: a session id, or ['visitor_id' => ...] or ['run_id' => ...]
+     * (or ['session_id' => ...]). ['session_id' => ..., 'verified' => true, 'verified_on' => ...] says the person passed your own check, on
+     * the device of the session verified_on; the label is then optional. $fraudKind, with 'fraud' only: 'account_takeover',
+     * 'payment_fraud', 'promo_abuse' or 'fake_account'.
      *
      * @param string|array $about
      */
-    public function feedback($about, string $label, ?string $note = null): array
+    public function feedback($about, ?string $label = null, ?string $note = null, ?string $fraudKind = null): array
     {
-        $label = strtolower(trim($label));   // as the API reads it
-        if (!in_array($label, ['fraud', 'legit', 'chargeback', 'confirmed_fraud'], true)) {
+        $label = strtolower(trim((string)$label));   // as the API reads it
+        $verify = is_array($about) ? self::given(array_intersect_key($about, ['verified' => 1, 'verified_on' => 1])) : [];
+        if (is_array($about)) $about = array_diff_key($about, $verify);
+        if ($verify && (($verify['verified'] ?? null) !== true || !isset($about['session_id']))) {
+            throw new \InvalidArgumentException('Signet: verified is true, with a session_id');
+        }
+        if (!in_array($label, ['fraud', 'legit', 'chargeback', 'confirmed_fraud'], true) && !($verify && $label === '')) {
             throw new \InvalidArgumentException("Signet: label must be 'fraud', 'legit', 'chargeback' or 'confirmed_fraud'");
         }
         $target = is_string($about) ? ['session_id' => $about] : (is_array($about) ? self::given($about) : []);
-        if (count($target) !== 1 || !in_array(key($target), ['session_id', 'visitor_id', 'workflow_session_id'], true) || trim((string)reset($target)) === '') {
-            throw new \InvalidArgumentException('Signet: give one of session_id, visitor_id or workflow_session_id');
+        if (count($target) !== 1 || !in_array(key($target), ['session_id', 'visitor_id', 'run_id'], true) || trim((string)reset($target)) === '') {
+            throw new \InvalidArgumentException('Signet: give one of session_id, visitor_id or run_id');
         }
-        if (($label === 'chargeback' || $label === 'confirmed_fraud') && key($target) !== 'workflow_session_id') {
-            throw new \InvalidArgumentException("Signet: '$label' is for a workflow session (workflow_session_id); a session or visitor takes 'fraud' or 'legit'");
+        if (($label === 'chargeback' || $label === 'confirmed_fraud') && key($target) !== 'run_id') {
+            throw new \InvalidArgumentException("Signet: '$label' is for a workflow session (run_id); a session or visitor takes 'fraud' or 'legit'");
         }
-        return $this->send('POST', '/v1/feedback', array_filter($target + ['label' => $label, 'note' => $note], static fn($v) => $v !== null));
+        return $this->send('POST', '/v1/feedback', array_filter($target + $verify + ['label' => $label === '' ? null : $label, 'note' => $note, 'fraud_kind' => $fraudKind], static fn($v) => $v !== null));
     }
 
     /**
-     * A visitor as your dashboard shows it: first_seen, last_seen, visits, answer, confidence_level, recognized_by, device and the last 20 sessions
+     * A visitor as your dashboard shows it: first_seen_at, last_seen_at, visits, answer, confidence_level, recognized_by, device and the last 20 sessions
      * (recent, newest first, each with what changed since the one before). No score and no decision: use assess. Uses no credits.
      */
     public function visitor(string $visitorId): array
@@ -181,36 +214,53 @@ final class Client
     }
 
     /**
+     * Say that two sessions with one visitor ID are two devices. The device the ID was made for keeps it; the other device's sessions move
+     * to a new ID and visitor.split is sent. Returns old, new and session_ids. Live secret key only.
+     */
+    public function splitSessions(string $sessionId, string $otherSessionId): array
+    {
+        self::required($otherSessionId, 'other session id');
+        return $this->send('POST', self::idPath('/v1/sessions', $sessionId) . '/split', ['other_session_id' => $otherSessionId]);
+    }
+
+    /** Take a split back: $sessionId is a session that has the new ID. Both IDs stay and count together. */
+    public function undoSplit(string $sessionId): array
+    {
+        return $this->send('DELETE', self::idPath('/v1/sessions', $sessionId) . '/split', null);
+    }
+
+    /**
      * Signet Email Risk: is this address a real person's inbox? Options: session_id, check_dns, remember.
      * Returns ['valid' => ..., 'risk_score' => ..., 'decision' => 'allow'|'review'|'deny', 'summary' => ..., 'reason_codes' => [...], ...].
      */
-    public function emailCheck(string $email, array $options = []): array
+    public function checkEmail(string $email, array $options = []): array
     {
         if ($email === '') {
             throw new \InvalidArgumentException('Signet: email is required');
         }
-        return $this->send('POST', '/v1/email/check', array_filter(array_merge(['email' => $email], $options), static fn($v) => $v !== null));
+        return $this->send('POST', '/v1/checks/email', array_filter(array_merge(['email' => $email], $options), static fn($v) => $v !== null));
     }
 
-    /** Check up to 100 addresses in one call. Options: check_dns, remember. */
-    public function emailCheckBatch(array $emails, array $options = []): array
+    /** Check up to 100 addresses in one call. Options: session_id, check_dns, remember. Returns ['data' => [one result for each address, in order]]. */
+    public function checkEmails(array $emails, array $options = []): array
     {
         if ($emails === []) {
             throw new \InvalidArgumentException('Signet: emails must not be empty');
         }
-        return $this->send('POST', '/v1/email/check/batch', array_filter(array_merge(['emails' => array_values($emails)], $options), static fn($v) => $v !== null));
+        $items = array_map(static fn($email) => array_filter(array_merge(['email' => $email], $options), static fn($v) => $v !== null), array_values($emails));
+        return $this->send('POST', '/v1/checks/email', ['items' => $items]);
     }
 
     /**
-     * Signet Promo Guard: has this person already used this promotion? Options: code (what the person typed), session_id, account_id, email, payment_hash, limit,
+     * Signet Promo Guard: has this person already used this promotion? Options: code (what the person typed), session_id, user_id, email, payment_hash, limit,
      * redeem (true records the use), value. Returns ['eligible' => ..., 'decision' => 'allow'|'review'|'deny', ...].
      */
-    public function promoCheck(string $campaign, array $options = []): array
+    public function checkPromo(string $campaign, array $options = []): array
     {
         if ($campaign === '') {
             throw new \InvalidArgumentException('Signet: campaign is required');
         }
-        return $this->send('POST', '/v1/promo/check', array_filter(array_merge(['campaign' => $campaign], $options), static fn($v) => $v !== null));
+        return $this->send('POST', '/v1/checks/promo', array_filter(array_merge(['campaign' => $campaign], $options), static fn($v) => $v !== null));
     }
 
     /** Undo a recorded redemption (the order was cancelled or refunded). */
@@ -221,7 +271,7 @@ final class Client
 
     /**
      * Signet Recovery: give a customer who was denied or sent to review a second chance. Send them to url when eligible is true.
-     * Options: account_id, amount, currency, return_url, steps, reference, expected (last_name and first_name or date_of_birth).
+     * Options: user_id, amount, currency, return_url, steps, reference, expected (last_name and first_name or date_of_birth).
      */
     public function createRecovery(string $sessionId, array $options = []): array
     {
@@ -238,15 +288,17 @@ final class Client
     }
 
     /**
-     * Signet ID Verification: make a link and send the customer to url. Options: level or checks, reference, return_url, session_id,
-     * document_type, min_age, expected, scenario (test keys), and any other field the API reference lists.
+     * Signet ID Verification: make a link and send the customer to url. Options: assurance_level or checks, reference, return_url, session_id,
+     * document_type, min_age, expected, scenario (test keys), and any other field the API reference lists. With customer_id (a Signet
+     * Customers id or your reference) the verification is the customer's: what it reads is checked against their record, and with no
+     * checks or assurance_level it asks for what they still need.
      */
     public function createVerification(array $options = []): array
     {
         return $this->send('POST', '/v1/verifications', self::given($options));
     }
 
-    /** A verification: status, outcome, decision, reason codes. Read it when the customer returns or on verification.completed. */
+    /** A verification: status, decision, reason codes. Read it when the customer returns or on verification.completed. */
     public function verification(string $verificationId): array
     {
         return $this->send('GET', '/v1/verifications/' . rawurlencode($verificationId), null);
@@ -273,50 +325,58 @@ final class Client
         return $this->send('POST', self::idPath('/v1/verifications', $verificationId) . '/review', self::given(['outcome' => $outcome, 'note' => $note]));
     }
 
-    /** Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities. A match is a lead, not a finding. */
-    public function screenName(string $name, array $options = []): array
+    /**
+     * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories. A match is
+     * a lead, not a finding. To screen a Signet Customers customer and keep the result as their evidence, pass null for the name and
+     * customer_id in $options.
+     */
+    public function screenName(?string $name, array $options = []): array
     {
+        if ($name === null) {
+            self::required((string) ($options['customer_id'] ?? ''), 'customer_id');
+            return $this->send('POST', '/v1/screenings', self::given($options));
+        }
         self::required($name, 'name');
         return $this->send('POST', '/v1/screenings', ['name' => $name] + self::given($options));
     }
 
-    /** Signet Phone Risk. Options: country (when the number has no +code), session_id, account_id. */
-    public function phoneCheck(string $phone, array $options = []): array
+    /** Signet Phone Risk. Options: country (when the number has no +code), session_id, user_id. */
+    public function checkPhone(string $phone, array $options = []): array
     {
         self::required($phone, 'phone');
-        return $this->send('POST', '/v1/phone/check', ['phone' => $phone] + self::given($options));
+        return $this->send('POST', '/v1/checks/phone', ['phone' => $phone] + self::given($options));
     }
 
     /** Signet Link Risk: is this link safe to show or follow? Options: session_id. */
-    public function urlCheck(string $url, array $options = []): array
+    public function checkLink(string $url, array $options = []): array
     {
         self::required($url, 'url');
-        return $this->send('POST', '/v1/url/check', ['url' => $url] + self::given($options));
+        return $this->send('POST', '/v1/checks/link', ['url' => $url] + self::given($options));
     }
 
-    /** Check up to 100 links in one call. Options: session_id. */
-    public function urlCheckBatch(array $urls, array $options = []): array
+    /** Check up to 100 links in one call. Options: session_id. Returns ['data' => [one result for each link, in order]]. */
+    public function checkLinks(array $urls, array $options = []): array
     {
         if ($urls === []) {
             throw new \InvalidArgumentException('Signet: urls must be a non-empty list');
         }
-        return $this->send('POST', '/v1/url/check/batch', ['urls' => array_values($urls)] + self::given($options));
+        return $this->send('POST', '/v1/checks/link', ['items' => array_map(static fn($url) => ['url' => $url] + self::given($options), array_values($urls))]);
     }
 
     /** Report a link as malicious (or not: malicious false), for your account or, on Growth and Scale with the network on, everyone (scope). */
-    public function reportUrl(string $url, array $options = []): array
+    public function reportLink(string $url, array $options = []): array
     {
         self::required($url, 'url');
-        return $this->send('POST', '/v1/url/report', ['url' => $url] + self::given($options));
+        return $this->send('POST', '/v1/links/report', ['url' => $url] + self::given($options));
     }
 
-    /** Signet Bank Verification: check an account before you pay into it. routing_number and account_number, or iban (and bic); account_holder_name, session_id, account_id, verification_id. */
-    public function bankVerify(array $account): array
+    /** Signet Bank Verification: check an account before you pay into it. routing_number and account_number, or iban (and bic); account_holder_name, session_id, user_id, verification_id. */
+    public function checkBank(array $account): array
     {
-        return $this->send('POST', '/v1/bank/verify', self::given($account));
+        return $this->send('POST', '/v1/checks/bank', self::given($account));
     }
 
-    /** Check an account and open a micro-deposit challenge: you send the two deposits, the holder reads them back. Same fields as bankVerify. */
+    /** Check an account and open a micro-deposit challenge: you send the two deposits, the holder reads them back. Same fields as checkBank. */
     public function createBankLink(array $account): array
     {
         return $this->send('POST', '/v1/bank/links', self::given($account));
@@ -328,13 +388,13 @@ final class Client
         return $this->send('GET', self::idPath('/v1/bank/links', $linkId), null);
     }
 
-    /** The two amounts the holder read from their statement, in cents. */
-    public function confirmBankLink(string $linkId, array $amountsCents): array
+    /** The two amounts the holder read from their statement, in major units (0.32). */
+    public function confirmBankLink(string $linkId, array $amounts): array
     {
-        if (count($amountsCents) !== 2) {
-            throw new \InvalidArgumentException('Signet: amounts_cents must be the two amounts');
+        if (count($amounts) !== 2) {
+            throw new \InvalidArgumentException('Signet: amounts must be the two amounts');
         }
-        return $this->send('POST', self::idPath('/v1/bank/links', $linkId) . '/confirm', ['amounts_cents' => array_values($amountsCents)]);
+        return $this->send('POST', self::idPath('/v1/bank/links', $linkId) . '/confirm', ['amounts' => array_values($amounts)]);
     }
 
     /** Delete a micro-deposit link. */
@@ -352,12 +412,6 @@ final class Client
         return $this->send('POST', '/v1/customers', self::given($fields));
     }
 
-    /** Create or update the customer with your reference. Safe to send again. A field sent as null is cleared. */
-    public function upsertCustomer(string $reference, array $fields): array
-    {
-        return $this->send('PUT', self::idPath('/v1/customers', $reference), $fields);
-    }
-
     /** A customer, by Signet id (cus_...) or your reference. */
     public function customer(string $customerId): array
     {
@@ -370,7 +424,7 @@ final class Client
         return $this->send('PATCH', self::idPath('/v1/customers', $customerId), $fields);
     }
 
-    /** Customers, newest first. Filters: status, kyc_status, rating, type, country, tag, due_for_review, edd, q, sort, limit, starting_after (offset still works). */
+    /** Customers, newest first. Filters: status, kyc_status, risk_rating, type, country, tag, due_for_review, edd, q, sort, limit, starting_after. */
     public function customers(array $filters = []): array
     {
         return $this->send('GET', '/v1/customers' . self::query($filters), null);
@@ -388,22 +442,10 @@ final class Client
         return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/status', self::given(['status' => $status, 'reason' => $reason]));
     }
 
-    /** An ID verification link for this customer. Options: checks, document_type, min_age, session_id, return_url, scenario (test keys). */
-    public function createCustomerVerification(string $customerId, array $options = []): array
-    {
-        return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/verifications', self::given($options));
-    }
-
-    /** Screen the customer's name against the sanctions lists and keep the result as evidence. */
-    public function screenCustomer(string $customerId): array
-    {
-        return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/screen', []);
-    }
-
     /** The customer's audit trail, newest first. Filters: limit. */
-    public function customerEvents(string $customerId, array $filters = []): array
+    public function customerAudit(string $customerId, array $filters = []): array
     {
-        return $this->send('GET', self::idPath('/v1/customers', $customerId) . '/events' . self::query($filters), null);
+        return $this->send('GET', self::idPath('/v1/customers', $customerId) . '/audit' . self::query($filters), null);
     }
 
     /** Notes on a customer, newest first. Filters: limit. */
@@ -437,9 +479,62 @@ final class Client
         return $this->send('DELETE', self::idPath(self::idPath('/v1/customers', $customerId) . '/relationships', $relationId), null);
     }
 
+    /** Confirm ('satisfy') or 'waive' a KYC requirement by hand, or 'reset' it to what the evidence says. The note (what you checked, or why) is required except for reset. */
+    public function setCustomerRequirement(string $customerId, string $key, string $action, ?string $note = null): array
+    {
+        self::required($action, 'action');
+        return $this->send('POST', self::idPath(self::idPath('/v1/customers', $customerId) . '/requirements', $key), self::given(['action' => $action, 'note' => $note]));
+    }
+
+    /** Tick off (done true) or reopen an item of the enhanced due diligence checklist. */
+    public function setCustomerEddItem(string $customerId, string $item, bool $done, ?string $note = null): array
+    {
+        return $this->send('PUT', self::idPath(self::idPath('/v1/customers', $customerId) . '/edd', $item), self::given(['done' => $done, 'note' => $note]));
+    }
+
+    /** The customer's completed periodic reviews, newest first. */
+    public function customerReviews(string $customerId): array
+    {
+        return $this->send('GET', self::idPath('/v1/customers', $customerId) . '/reviews', null);
+    }
+
+    /** Record a completed periodic review. Outcome: no_change, updated, escalated or exit_relationship; the note says what was reviewed. */
+    public function completeCustomerReview(string $customerId, string $outcome, string $note): array
+    {
+        self::required($note, 'note');
+        return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/reviews', ['outcome' => $outcome !== '' ? $outcome : 'no_change', 'note' => $note]);
+    }
+
+    /** The customer risk model in force: points per factor, rating thresholds and the country lists. */
+    public function customerRiskModel(): array
+    {
+        return $this->send('GET', '/v1/customers/risk-model', null);
+    }
+
+    /** Replace the customer risk model with the whole model (Growth and Scale): send customerRiskModel()'s model back, changed. A null is sent as null. */
+    public function setCustomerRiskModel(array $model): array
+    {
+        return $this->send('PUT', '/v1/customers/risk-model', $model);
+    }
+
+    /** Go back to the built-in risk model. */
+    public function resetCustomerRiskModel(): array
+    {
+        return $this->send('DELETE', '/v1/customers/risk-model', null);
+    }
+
+    /** Correct a kept BSA record (kind: transaction, customer or alert): the correction is kept beside it. Changes: the corrected values. */
+    public function correctRecord(string $kind, string $id, string $reason, array $changes): array
+    {
+        self::required($kind, 'kind');
+        self::required($id, 'id');
+        self::required($reason, 'reason');
+        return $this->send('POST', '/v1/records/corrections', ['kind' => $kind, 'id' => $id, 'reason' => $reason, 'changes' => $changes]);
+    }
+
     /**
      * Signet Transaction Monitoring: send a transaction and get its decision. Fields: external_id (yours; sending it again updates it), customer,
-     * amount, currency, type, direction, status, method, occurred_at, instrument, counterparty, session_id, ip, country, metadata.
+     * amount, currency, type, direction, status, method, occurred_at, instrument, counterparty, session_id, ip, country, shipping_address, billing_address, metadata.
      */
     public function createTransaction(array $fields): array
     {
@@ -467,25 +562,19 @@ final class Client
         return $this->send('GET', '/v1/transactions' . self::query($filters), null);
     }
 
-    /** A transaction's new status: pending, completed, declined, reversed, refunded or charged_back. */
-    public function setTransactionStatus(string $transactionId, string $status): array
-    {
-        return $this->send('POST', self::idPath('/v1/transactions', $transactionId) . '/status', ['status' => $status]);
-    }
-
     /** Signet Photo Proof: ask for live photos of an item and send the customer to url. Options: reference, customer, prompt, shots (1 to 6), return_url, scenario (test keys). */
     public function createPhotoProof(array $options = []): array
     {
         return $this->send('POST', '/v1/photo-proofs', self::given($options));
     }
 
-    /** A photo proof: status, decision ('genuine' | 'review' | 'suspect'), score, reasons and each photo's finding. */
+    /** A photo proof: status, verdict ('genuine' | 'review' | 'suspect'), risk_score, reasons and each photo's finding. */
     public function photoProof(string $proofId): array
     {
         return $this->send('GET', '/v1/photo-proofs/' . rawurlencode($proofId), null);
     }
 
-    /** The signed statement of a finished proof: each photo's SHA-256, when it was taken and the decision. */
+    /** The signed statement of a finished proof: each photo's SHA-256, when it was taken and the verdict. */
     public function photoProofManifest(string $proofId): array
     {
         return $this->send('GET', '/v1/photo-proofs/' . rawurlencode($proofId) . '/manifest', null);
@@ -498,7 +587,7 @@ final class Client
     }
 
     /**
-     * Signet Workflows: start a session of a published workflow and send the customer to url. Options: reference, account_id, session_id,
+     * Signet Workflows: start a session of a published workflow and send the customer to url. Options: reference, user_id, session_id,
      * email, phone, name, url, campaign, amount, currency, locale, return_url, payee, new_payee, and draft (true, with a test key: run the
      * unpublished draft instead).
      */
@@ -509,70 +598,17 @@ final class Client
         }
         $draft = $options['draft'] ?? null;
         unset($options['draft']);
-        return $this->send('POST', '/v1/workflows/' . rawurlencode($workflowId) . '/sessions' . self::query(['draft' => $draft]), self::given($options));
+        return $this->send('POST', '/v1/workflows/' . rawurlencode($workflowId) . '/runs' . self::query(['draft' => $draft]), self::given($options));
     }
 
-    /** A workflow session: status, decision, score, reason_codes, steps and inputs. */
-    public function workflowSession(string $sessionId, ?string $workflowId = null): array
+    /** Find workflow sessions, newest first. Filters: reference, user_id, workflow, status, decision, link, limit, starting_after. */
+    public function runs(array $filters = []): array
     {
-        return $this->send('GET', self::workflowSessionPath($sessionId, $workflowId), null);
-    }
-
-    /** A workflow session's path: under its workflow when it is known, else the older /v1/workflow-sessions/{id}. */
-    private static function workflowSessionPath(string $sessionId, ?string $workflowId): string
-    {
-        if ($sessionId === '') throw new \InvalidArgumentException('Signet: sessionId is required');
-        return ($workflowId !== null && $workflowId !== '' ? '/v1/workflows/' . rawurlencode($workflowId) . '/sessions/' : '/v1/workflow-sessions/') . rawurlencode($sessionId);
-    }
-
-    /** Find workflow sessions, newest first. Filters: reference, account_id, workflow, status, decision, link, limit, starting_after. */
-    public function workflowSessions(array $filters = []): array
-    {
-        return $this->send('GET', '/v1/workflow-sessions' . self::query($filters), null);
+        return $this->send('GET', '/v1/runs' . self::query($filters), null);
     }
 
     /**
-     * Start links: a link anyone can open, without your server. Options: name, slug, mode ('test' or 'live'), max_sessions, per_day, expires_at,
-     * fixed (reference, campaign, amount, currency, locale, return_url), allow (a list of 'reference', 'email', 'amount', 'account_id'),
-     * require_signature. The answer has the secret, here only. Sign values with signWorkflowLink.
-     */
-    public function createWorkflowLink(string $workflowId, array $options = []): array
-    {
-        return $this->send('POST', self::workflowPath($workflowId) . '/links', self::given($options));
-    }
-
-    /** A workflow's start links, and how many live sessions they started this month. */
-    public function workflowLinks(string $workflowId): array
-    {
-        return $this->send('GET', self::workflowPath($workflowId) . '/links', null);
-    }
-
-    /** Change or pause (['active' => false]) a start link. What is left out stays as it is. */
-    public function updateWorkflowLink(string $workflowId, string $linkId, array $options): array
-    {
-        return $this->send('PUT', self::workflowLinkPath($workflowId, $linkId), self::given($options));
-    }
-
-    /** Delete a start link. The address stops working at once. */
-    public function deleteWorkflowLink(string $workflowId, string $linkId): array
-    {
-        return $this->send('DELETE', self::workflowLinkPath($workflowId, $linkId), null);
-    }
-
-    /** A new signing secret. Addresses signed with the old one stop working. */
-    public function replaceWorkflowLinkSecret(string $workflowId, string $linkId): array
-    {
-        return $this->send('POST', self::workflowLinkPath($workflowId, $linkId) . '/secret', self::given([]));
-    }
-
-    /** How a workflow performs: a funnel per version, decisions per day, totals per start link. Filters: days (1 to 90), link. */
-    public function workflowResults(string $workflowId, array $filters = []): array
-    {
-        return $this->send('GET', self::workflowPath($workflowId) . '/results' . self::query($filters), null);
-    }
-
-    /**
-     * A start link's address with values nobody can change. Values: reference, email, amount, currency, account_id (what the link allows).
+     * A start link's address with values nobody can change. Values: reference, email, amount, currency, user_id (what the link allows).
      * Call it on your server only: the secret must not reach a browser.
      */
     public static function signWorkflowLink(string $url, array $values, string $secret, int $expiresIn = 3600, ?int $now = null): string
@@ -599,115 +635,101 @@ final class Client
         return '/v1/workflows/' . rawurlencode($workflowId);
     }
 
-    private static function workflowLinkPath(string $workflowId, string $linkId): string
-    {
-        if ($linkId === '') {
-            throw new \InvalidArgumentException('Signet: link id is required');
-        }
-        return self::workflowPath($workflowId) . '/links/' . rawurlencode($linkId);
-    }
-
-    /** Cancel a session the customer has not finished. The link stops working. */
-    public function cancelWorkflowSession(string $sessionId, ?string $workflowId = null): array
-    {
-        return $this->send('POST', self::workflowSessionPath($sessionId, $workflowId) . '/cancel', self::given([]));
-    }
-
     /**
      * Where offered: ask a customer to confirm it is them, with the phone they enrolled.
      * Options: return_url, reason (shown to the customer), scenario (test keys). Then read verification($id)['camera_key']['confirmed'].
      */
-    public function checkCameraKey(string $accountId, array $options = []): array
+    public function checkCameraKey(string $userId, array $options = []): array
     {
-        return $this->send('POST', self::cameraKeyPath($accountId) . '/check', self::given($options));
+        return $this->send('POST', self::cameraKeyPath($userId) . '/check', self::given($options));
     }
 
     /** Where offered: an account's keys, newest first. */
-    public function cameraKeys(string $accountId): array
+    public function cameraKeys(string $userId): array
     {
-        return $this->send('GET', self::cameraKeyPath($accountId), null);
+        return $this->send('GET', self::cameraKeyPath($userId), null);
     }
 
     /** Where offered: delete one key. */
-    public function removeCameraKey(string $accountId, string $keyId): array
+    public function removeCameraKey(string $userId, string $keyId): array
     {
         if ($keyId === '') {
             throw new \InvalidArgumentException('Signet: key id is required');
         }
-        return $this->send('DELETE', self::cameraKeyPath($accountId) . '/' . rawurlencode($keyId), null);
+        return $this->send('DELETE', self::cameraKeyPath($userId) . '/' . rawurlencode($keyId), null);
     }
 
     /** Where offered: delete every key of the account. */
-    public function removeAllCameraKeys(string $accountId): array
+    public function removeAllCameraKeys(string $userId): array
     {
-        return $this->send('DELETE', self::cameraKeyPath($accountId), null);
+        return $this->send('DELETE', self::cameraKeyPath($userId), null);
     }
 
     /**
      * Trusted Devices: what a page needs to show the passkey prompt. $purpose is 'create' (after the person has proved who they are) or 'get'
      * (when they return). Give the answer to Signet.passkey.create or Signet.passkey.get in the page.
      */
-    public function passkeyOptions(string $accountId, string $sessionId, string $purpose, ?string $userName = null): array
+    public function passkeyOptions(string $userId, string $sessionId, string $purpose, ?string $userName = null): array
     {
         if ($sessionId === '' || $purpose === '') {
             throw new \InvalidArgumentException('Signet: session id and purpose are required');
         }
-        return $this->send('POST', self::passkeyPath($accountId) . '/options', self::given(['session_id' => $sessionId, 'purpose' => $purpose, 'user_name' => $userName]));
+        return $this->send('POST', self::passkeyPath($userId) . '/options', self::given(['session_id' => $sessionId, 'purpose' => $purpose, 'user_name' => $userName]));
     }
 
     /** Trusted Devices: store a new passkey and trust the browser it was made in. $credential is what Signet.passkey.create gave the page. */
-    public function createPasskey(string $accountId, string $sessionId, array $credential, ?string $label = null): array
+    public function createPasskey(string $userId, string $sessionId, array $credential, ?string $label = null): array
     {
         if ($sessionId === '' || $credential === []) {
             throw new \InvalidArgumentException('Signet: session id and credential are required');
         }
-        return $this->send('POST', self::passkeyPath($accountId), self::given(['session_id' => $sessionId, 'credential' => $credential, 'label' => $label]));
+        return $this->send('POST', self::passkeyPath($userId), self::given(['session_id' => $sessionId, 'credential' => $credential, 'label' => $label]));
     }
 
     /** Trusted Devices: did the person use a passkey of this account? Read verified, then binding: 'key' is this device, 'passkey_synced' is the person. */
-    public function checkPasskey(string $accountId, string $sessionId, array $credential): array
+    public function checkPasskey(string $userId, string $sessionId, array $credential): array
     {
         if ($sessionId === '' || $credential === []) {
             throw new \InvalidArgumentException('Signet: session id and credential are required');
         }
-        return $this->send('POST', self::passkeyPath($accountId) . '/check', ['session_id' => $sessionId, 'credential' => $credential]);
+        return $this->send('POST', self::passkeyPath($userId) . '/check', ['session_id' => $sessionId, 'credential' => $credential]);
     }
 
     /** Trusted Devices: an account's passkeys, most recently used first. */
-    public function passkeys(string $accountId): array
+    public function passkeys(string $userId): array
     {
-        return $this->send('GET', self::passkeyPath($accountId), null);
+        return $this->send('GET', self::passkeyPath($userId), null);
     }
 
     /** Trusted Devices: revoke one passkey. */
-    public function removePasskey(string $accountId, string $passkeyId): array
+    public function removePasskey(string $userId, string $passkeyId): array
     {
         if ($passkeyId === '') {
             throw new \InvalidArgumentException('Signet: passkey id is required');
         }
-        return $this->send('DELETE', self::passkeyPath($accountId) . '/' . rawurlencode($passkeyId), null);
+        return $this->send('DELETE', self::passkeyPath($userId) . '/' . rawurlencode($passkeyId), null);
     }
 
     /** Trusted Devices: revoke every passkey of the account. */
-    public function removeAllPasskeys(string $accountId): array
+    public function removeAllPasskeys(string $userId): array
     {
-        return $this->send('DELETE', self::passkeyPath($accountId), null);
+        return $this->send('DELETE', self::passkeyPath($userId), null);
     }
 
-    private static function passkeyPath(string $accountId): string
+    private static function passkeyPath(string $userId): string
     {
-        if ($accountId === '') {
-            throw new \InvalidArgumentException('Signet: account id is required');
+        if ($userId === '') {
+            throw new \InvalidArgumentException('Signet: user id is required');
         }
-        return '/v1/accounts/' . rawurlencode($accountId) . '/passkeys';
+        return '/v1/users/' . rawurlencode($userId) . '/passkeys';
     }
 
-    private static function cameraKeyPath(string $accountId): string
+    private static function cameraKeyPath(string $userId): string
     {
-        if ($accountId === '') {
-            throw new \InvalidArgumentException('Signet: account id is required');
+        if ($userId === '') {
+            throw new \InvalidArgumentException('Signet: user id is required');
         }
-        return '/v1/accounts/' . rawurlencode($accountId) . '/camera-keys';
+        return '/v1/users/' . rawurlencode($userId) . '/camera-keys';
     }
 
     private static function given(array $options): array
@@ -776,7 +798,7 @@ final class Client
 
     /**
      * Signet Dispute Evidence: the earlier undisputed payments that link a customer to a disputed one, the Visa Compelling Evidence 3.0
-     * check and a narrative for the dispute response. Pass transaction_id or session_id; optional dispute_date, reason, mark_disputed.
+     * check and a narrative for the dispute response. Pass transaction_id or session_id; optional disputed_at, reason, mark_disputed.
      */
     public function disputeEvidence(array $input): array
     {
@@ -810,12 +832,12 @@ final class Client
 
     /**
      * Proof that a decision is in the decision log and unchanged. Pass assessment_id, session_id (its newest assessment),
-     * verification_id or workflow_session_id. Save the answer and check it offline with logverify/verify.py.
+     * verification_id or run_id. Save the answer and check it offline with logverify/verify.py.
      */
     public function logProof(array $input): array
     {
-        if (!empty($input['workflow_session_id'])) {
-            $q = ['kind' => 'workflow', 'id' => $input['workflow_session_id']];
+        if (!empty($input['run_id'])) {
+            $q = ['kind' => 'workflow', 'id' => $input['run_id']];
         } elseif (!empty($input['verification_id'])) {
             $q = ['kind' => 'verification', 'id' => $input['verification_id']];
         } elseif (!empty($input['assessment_id'])) {
@@ -823,56 +845,85 @@ final class Client
         } elseif (!empty($input['session_id'])) {
             $q = ['kind' => 'assessment', 'session_id' => $input['session_id']];
         } else {
-            throw new \InvalidArgumentException('Signet: assessment_id, session_id, verification_id or workflow_session_id is required');
+            throw new \InvalidArgumentException('Signet: assessment_id, session_id, verification_id or run_id is required');
         }
         return $this->send('GET', '/v1/log/proof?' . http_build_query($q, '', '&', PHP_QUERY_RFC3986), null);
     }
 
-    /** Erase a visitor and every session and label linked to it, for a data-subject request. */
-    public function deleteVisitor(string $visitorId): array
-    {
-        return $this->send('DELETE', self::idPath('/v1/visitors', $visitorId), null);
-    }
-
     /**
-     * Erase a data subject (GDPR art. 17 / CCPA deletion): give at least one of visitor_id, session_id, account_id or client_token. Answers
+     * Erase a data subject (GDPR art. 17 / CCPA deletion): give at least one of visitor_id, session_id, user_id or client_token. Answers
      * what was erased; with BSA record keeping on, kept_for_bsa is true and the account's regulated records are kept. A legal hold is 409 legal_hold.
      */
     public function erasePerson(array $identifiers): array
     {
         $body = self::given($identifiers);
-        if (empty($body['visitor_id']) && empty($body['session_id']) && empty($body['account_id']) && empty($body['client_token'])) {
-            throw new \InvalidArgumentException('Signet: visitor_id, session_id, account_id or client_token is required');
+        if (empty($body['visitor_id']) && empty($body['session_id']) && empty($body['user_id']) && empty($body['client_token'])) {
+            throw new \InvalidArgumentException('Signet: visitor_id, session_id, user_id or client_token is required');
         }
         return $this->send('POST', '/v1/privacy/erase', $body);
     }
 
-    /** The personal data stored about a device or account (GDPR art. 15 / CCPA access): give at least one of visitor_id, account_id or session_id. */
+    /** The personal data stored about a device or account (GDPR art. 15 / CCPA access): give at least one of visitor_id, user_id or session_id. */
     public function exportPerson(array $identifiers): array
     {
-        if (empty($identifiers['visitor_id']) && empty($identifiers['account_id']) && empty($identifiers['session_id'])) {
-            throw new \InvalidArgumentException('Signet: visitor_id, account_id or session_id is required');
+        if (empty($identifiers['visitor_id']) && empty($identifiers['user_id']) && empty($identifiers['session_id'])) {
+            throw new \InvalidArgumentException('Signet: visitor_id, user_id or session_id is required');
         }
         return $this->send('GET', '/v1/privacy/export' . self::query($identifiers), null);
     }
 
-    /** A session's last assessment, as assess or assessSession answered it, without scoring it again. Uses no credits. */
+    /** A session's last assessment, as assess answered it, without scoring it again. Uses no credits. */
     public function session(string $sessionId): array
     {
         return $this->send('GET', self::idPath('/v1/sessions', $sessionId), null);
     }
 
     /**
-     * Assess a session now and keep the answer, which session() then reads. Options: event, account_id, amount, currency, profile,
-     * payment_hash, ip, user_agent, transaction_id, receipt_id. Returns ['decision' => 'allow'|'review'|'deny', 'risk_score' => ..., ...].
+     * Add what you learned to a session. Changes: user_id and tags (null clears either), suspect (true or false, counted as feedback).
+     * What is left out stays as it is. Returns the session as searchSessions lists it.
      */
-    public function assessSession(string $sessionId, array $options = []): array
+    public function updateSession(string $sessionId, array $changes): array
     {
-        $body = self::given($options);
-        if (!isset($body['profile']) && $this->profile !== null) {
-            $body['profile'] = $this->profile;
+        if (($changes['tags'] ?? null) === []) {
+            $changes['tags'] = new \stdClass();
         }
-        return $this->send('POST', self::idPath('/v1/sessions', $sessionId), $body);
+        return $this->send('PATCH', self::idPath('/v1/sessions', $sessionId), $changes);
+    }
+
+    /**
+     * Set the two flags Apple keeps for the iPhone of a session; a flag left null stays as it is. Needs your Apple key in the dashboard
+     * and a live secret key. Returns session_id and device_flags.
+     */
+    public function setDeviceFlags(string $sessionId, ?bool $first = null, ?bool $second = null): array
+    {
+        $path = self::idPath('/v1/sessions', $sessionId) . '/device-flags';
+        if ($first === null && $second === null) {
+            throw new \InvalidArgumentException('Signet: give first or second');
+        }
+        return $this->send('POST', $path, self::given(['first' => $first, 'second' => $second]));
+    }
+
+    /**
+     * Your account's sessions, newest first, inside your retention period: data, has_more and test. Filters (all optional): visitor_id,
+     * user_id, ip (an address or a range such as 203.0.113.0/24), asn, country, platform, app_id, origin, decision, min_risk_score, reason_code,
+     * from, to, test, limit (1 to 100), starting_after, and each smart signal by its key ('vpn' => true, 'bot' => 'ai_agent'). While has_more
+     * is true, pass the last session_id as starting_after with the same filters. Uses no credits.
+     */
+    public function searchSessions(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/sessions' . self::query($filters), null);
+    }
+
+    /** The reason codes your answers can carry, each once: code, description and effect (raises_risk, lowers_risk, or none for a code noted beside the score). */
+    public function reasonCodes(): array
+    {
+        return $this->send('GET', '/v1/reason-codes', null);
+    }
+
+    /** One reason code (any case) as reasonCodes() lists it. 404 not_found for a code your answers cannot carry. */
+    public function reasonCode(string $code): array
+    {
+        return $this->send('GET', self::idPath('/v1/reason-codes', $code), null);
     }
 
     /**
@@ -921,16 +972,14 @@ final class Client
         return $this->send('GET', '/v1/log/keys', null);
     }
 
-    /** Test keys: the sandbox customers a test key can read, and the scenarios a test upsert can ask for. */
-    public function customerScenarios(): array
+    /**
+     * Test keys: the sandbox scenarios you can ask for. $product: 'customer' (the sandbox customers a test key can read, and what a test upsert can ask for),
+     * 'transaction' (send customer test_<id>) or 'photo_proof' (the outcomes a test photo proof can simulate).
+     */
+    public function scenarios(string $product): array
     {
-        return $this->send('GET', '/v1/customers/scenarios', null);
-    }
-
-    /** Test keys: the scenarios a test transaction can ask for (send customer test_<id>). */
-    public function transactionScenarios(): array
-    {
-        return $this->send('GET', '/v1/transactions/scenarios', null);
+        self::required($product, 'product');
+        return $this->send('GET', '/v1/scenarios' . self::query(['product' => $product]), null);
     }
 
     // ID verifications: after the decision.
@@ -958,9 +1007,9 @@ final class Client
     }
 
     /** A verification's audit trail, oldest first, including every time an image was viewed. */
-    public function verificationEvents(string $verificationId): array
+    public function verificationAudit(string $verificationId): array
     {
-        return $this->send('GET', self::idPath('/v1/verifications', $verificationId) . '/events', null);
+        return $this->send('GET', self::idPath('/v1/verifications', $verificationId) . '/audit', null);
     }
 
     /** Which images are still stored for a verification (document_front, document_back, selfie), and when they will be deleted. */
@@ -1002,16 +1051,10 @@ final class Client
 
     // Photo Proof: lists, pictures and the sandbox.
 
-    /** Photo proofs, newest first: live ones with a live key, test ones with a test key. Filters: status, decision, reference, customer, limit, starting_after. */
+    /** Photo proofs, newest first: live ones with a live key, test ones with a test key. Filters: status, verdict, reference, customer, limit, starting_after. */
     public function photoProofs(array $filters = []): array
     {
         return $this->send('GET', '/v1/photo-proofs' . self::query($filters), null);
-    }
-
-    /** Test keys: the outcomes a test photo proof can simulate. */
-    public function photoProofScenarios(): array
-    {
-        return $this->send('GET', '/v1/photo-proofs/scenarios', null);
     }
 
     /** One picture of a proof ($n from 1), as the bytes of a JPEG (or PNG) image. Every download is written to the proof's audit trail. */
@@ -1021,12 +1064,12 @@ final class Client
     }
 
     /** A photo proof's audit trail, oldest first, including every time a picture was viewed. */
-    public function photoProofEvents(string $proofId): array
+    public function photoProofAudit(string $proofId): array
     {
-        return $this->send('GET', self::idPath('/v1/photo-proofs', $proofId) . '/events', null);
+        return $this->send('GET', self::idPath('/v1/photo-proofs', $proofId) . '/audit', null);
     }
 
-    /** Test keys: complete a test photo proof with a scenario (see photoProofScenarios). Without one, the scenario it was made with (or the default). */
+    /** Test keys: complete a test photo proof with a scenario (see scenarios('photo_proof')). Without one, the scenario it was made with (or the default). */
     public function simulatePhotoProof(string $proofId, ?string $scenario = null): array
     {
         return $this->send('POST', self::idPath('/v1/photo-proofs', $proofId) . '/simulate', trim($scenario ?? '') === '' ? [] : ['scenario' => $scenario]);
@@ -1034,16 +1077,10 @@ final class Client
 
     // Reports.
 
-    /** The reports you can pull and the tables in each. */
+    /** The reports you can pull, the tables in each, and the values their filters take on your account. */
     public function reports(): array
     {
         return $this->send('GET', '/v1/reports', null);
-    }
-
-    /** The values the report filters can take on your account, and the ranges your plan allows. */
-    public function reportOptions(): array
-    {
-        return $this->send('GET', '/v1/reports/options', null);
     }
 
     /** The weekly summary: last full week (Monday to Sunday, UTC) against the week before. */
@@ -1053,52 +1090,22 @@ final class Client
     }
 
     /**
-     * One report (summary, risk, devices, network, accounts, review, quality, verification or usage) with its numbers, insights and tables.
-     * Filters: range ('24h', '7d', '30d', '90d') or from and to, compare, granularity, tz_offset, event_type, profile, decision, country.
+     * One report (summary, risk, devices, network, accounts, review, quality, verification, workflows or usage) with its numbers, insights
+     * and tables. Filters: range ('24h', '7d', '30d', '90d') or from and to, compare, granularity, tz_offset, event_type, profile, decision,
+     * country (workflow_id and link instead for the workflows report); table (that table only).
      */
     public function report(string $report, array $filters = []): array
     {
         return $this->send('GET', self::idPath('/v1/reports', $report) . self::query($filters), null);
     }
 
-    /** One table of a report. Same filters as report. */
-    public function reportTable(string $report, string $table, array $filters = []): array
-    {
-        return $this->send('GET', self::idPath(self::idPath('/v1/reports', $report), $table) . self::query($filters), null);
-    }
-
     /** One table of a report as CSV text, for spreadsheets (Growth and Scale). Same filters as report. */
-    public function reportTableCsv(string $report, string $table, array $filters = []): string
+    public function reportCsv(string $report, string $table, array $filters = []): string
     {
-        return $this->sendRaw(self::idPath(self::idPath('/v1/reports', $report), $table) . '.csv' . self::query($filters), 'text/csv');
+        return $this->sendRaw(self::idPath('/v1/reports', $report) . self::query(['table' => $table, 'format' => 'csv'] + $filters), 'text/csv');
     }
 
     // Webhooks.
-
-    /** Your account's webhook settings and its last 10 deliveries. */
-    public function webhook(): array
-    {
-        return $this->send('GET', '/v1/webhook', null);
-    }
-
-    /** Set your account's webhook to a public https $url. Options: events (such as ['review', 'deny']), rotate_secret (true for a new secret at once). */
-    public function setWebhook(string $url, array $options = []): array
-    {
-        self::required($url, 'url');
-        return $this->send('PUT', '/v1/webhook', ['url' => $url] + self::given($options));
-    }
-
-    /** Remove your account's webhook. Endpoints made with createWebhookEndpoint stay. */
-    public function deleteWebhook(): array
-    {
-        return $this->send('DELETE', '/v1/webhook', null);
-    }
-
-    /** Send a signed sample event to your account's webhook. */
-    public function testWebhook(): array
-    {
-        return $this->send('POST', '/v1/webhook/test', []);
-    }
 
     /** Your webhook endpoints. Filters: limit, starting_after. */
     public function webhookEndpoints(array $filters = []): array
@@ -1161,139 +1168,96 @@ final class Client
     // Trusted Devices.
 
     /** Trusted Devices: trust the browser of a session for an account, after the person has proved who they are on it. */
-    public function trustDevice(string $accountId, string $sessionId, ?string $label = null): array
+    public function trustDevice(string $userId, string $sessionId, ?string $label = null): array
     {
         self::required($sessionId, 'session id');
-        return $this->send('POST', self::accountPath($accountId, 'devices'), self::given(['session_id' => $sessionId, 'label' => $label]));
+        return $this->send('POST', self::userPath($userId, 'devices'), self::given(['session_id' => $sessionId, 'label' => $label]));
     }
 
-    /** Trusted Devices: is the browser of this session one the account trusts? Read trusted and recommendation ('allow', 'step_up', 'enroll'). */
-    public function checkTrustedDevice(string $accountId, string $sessionId): array
+    /** Trusted Devices: is the browser of this session one the account trusts? Read trusted and next_step ('allow', 'step_up', 'enroll'). */
+    public function checkTrustedDevice(string $userId, string $sessionId): array
     {
         self::required($sessionId, 'session id');
-        return $this->send('POST', self::accountPath($accountId, 'devices') . '/check', ['session_id' => $sessionId]);
+        return $this->send('POST', self::userPath($userId, 'devices') . '/check', ['session_id' => $sessionId]);
     }
 
     /** Trusted Devices: the devices an account trusts, and the ones it revoked. */
-    public function trustedDevices(string $accountId): array
+    public function trustedDevices(string $userId): array
     {
-        return $this->send('GET', self::accountPath($accountId, 'devices'), null);
+        return $this->send('GET', self::userPath($userId, 'devices'), null);
     }
 
     /** Trusted Devices: revoke one device. */
-    public function removeTrustedDevice(string $accountId, string $deviceId): array
+    public function removeTrustedDevice(string $userId, string $deviceId): array
     {
-        return $this->send('DELETE', self::idPath(self::accountPath($accountId, 'devices'), $deviceId), null);
+        return $this->send('DELETE', self::idPath(self::userPath($userId, 'devices'), $deviceId), null);
     }
 
     /** Trusted Devices: revoke every device of the account (after a password reset or a suspected takeover). */
-    public function removeAllTrustedDevices(string $accountId): array
+    public function removeAllTrustedDevices(string $userId): array
     {
-        return $this->send('DELETE', self::accountPath($accountId, 'devices'), null);
+        return $this->send('DELETE', self::userPath($userId, 'devices'), null);
     }
 
     // Where offered.
 
     /** Where offered: what is kept for an account: its factors and its last checks. */
-    public function imprint(string $accountId): array
+    public function imprint(string $userId): array
     {
-        return $this->send('GET', self::accountPath($accountId, 'imprint'), null);
+        return $this->send('GET', self::userPath($userId, 'imprint'), null);
     }
 
     /**
      * Where offered: enroll what can be read without asking the customer, right after they proved who they are.
      * Options: session_id, verification_id, bank_link_id, email, phone, factors, under_18.
      */
-    public function enrollImprint(string $accountId, array $options): array
+    public function enrollImprint(string $userId, array $options): array
     {
-        return $this->send('POST', self::accountPath($accountId, 'imprint') . '/enroll', self::given($options));
+        return $this->send('POST', self::userPath($userId, 'imprint') . '/enroll', self::given($options));
     }
 
     /**
      * Where offered: is this the same person as before? Options: level (1 to 3), session_id, factors, email, phone, bank_link_id,
      * capture, return_url, reason, scenario (test keys). When status is pending, send the customer to url and read imprintCheck later.
      */
-    public function checkImprint(string $accountId, array $options = []): array
+    public function checkImprint(string $userId, array $options = []): array
     {
-        return $this->send('POST', self::accountPath($accountId, 'imprint') . '/check', self::given($options));
+        return $this->send('POST', self::userPath($userId, 'imprint') . '/check', self::given($options));
     }
 
     /** Where offered: one check, with what each factor said. */
-    public function imprintCheck(string $accountId, string $checkId): array
+    public function imprintCheck(string $userId, string $checkId): array
     {
-        return $this->send('GET', self::idPath(self::accountPath($accountId, 'imprint') . '/checks', $checkId), null);
+        return $this->send('GET', self::idPath(self::userPath($userId, 'imprint') . '/checks', $checkId), null);
     }
 
     /** Where offered: delete one factor. The rest stays. */
-    public function removeImprintFactor(string $accountId, string $factor): array
+    public function removeImprintFactor(string $userId, string $factor): array
     {
-        return $this->send('DELETE', self::idPath(self::accountPath($accountId, 'imprint') . '/factors', $factor), null);
+        return $this->send('DELETE', self::idPath(self::userPath($userId, 'imprint') . '/factors', $factor), null);
     }
 
     /** Where offered: delete what is kept for an account and every check of it. */
-    public function deleteImprint(string $accountId): array
+    public function deleteImprint(string $userId): array
     {
-        return $this->send('DELETE', self::accountPath($accountId, 'imprint'), null);
+        return $this->send('DELETE', self::userPath($userId, 'imprint'), null);
     }
 
-    /** '/v1/accounts/{accountId}/' . $what, with the account id required. */
-    private static function accountPath(string $accountId, string $what): string
+    /** '/v1/users/{userId}/' . $what, with the account id required. */
+    private static function userPath(string $userId, string $what): string
     {
-        if ($accountId === '') {
-            throw new \InvalidArgumentException('Signet: account id is required');
+        if ($userId === '') {
+            throw new \InvalidArgumentException('Signet: user id is required');
         }
-        return '/v1/accounts/' . rawurlencode($accountId) . '/' . $what;
+        return '/v1/users/' . rawurlencode($userId) . '/' . $what;
     }
 
-    // Custom domains for hosted pages, where offered.
-
-    /** Your custom domains for hosted workflow pages, with their status and the DNS records to make. */
-    public function domains(): array
-    {
-        return $this->send('GET', '/v1/domains', null);
-    }
-
-    /** Add a custom domain (such as verify.yourshop.com). Make the two records in the answer; pages are served there once both are found. */
-    public function addDomain(string $host): array
-    {
-        self::required($host, 'host');
-        return $this->send('POST', '/v1/domains', ['host' => $host]);
-    }
-
-    /** One custom domain. */
-    public function domain(string $domainId): array
-    {
-        return $this->send('GET', self::idPath('/v1/domains', $domainId), null);
-    }
-
-    /** Check a custom domain's DNS records now. Read status and each record's state in the answer. */
-    public function verifyDomain(string $domainId): array
-    {
-        return $this->send('POST', self::idPath('/v1/domains', $domainId) . '/verify', []);
-    }
-
-    /** Remove a custom domain. Pages stop being served there at once. */
-    public function removeDomain(string $domainId): array
-    {
-        return $this->send('DELETE', self::idPath('/v1/domains', $domainId), null);
-    }
-
-    // Workflows: build, publish and run.
+    // Workflows: read and run. Build them in the dashboard.
 
     /** Your workflows, newest change first, with their last 30 days. */
     public function workflows(): array
     {
         return $this->send('GET', '/v1/workflows', null);
-    }
-
-    /**
-     * Create a workflow as a draft. Options: template ('signup', 'checkout', 'payout', 'age', 'seller', 'recovery', 'refund', 'blank') or
-     * definition (steps, rules, brand, copy), domain_id. Publish it to run live sessions.
-     */
-    public function createWorkflow(string $name, array $options = []): array
-    {
-        self::required($name, 'name');
-        return $this->send('POST', '/v1/workflows', ['name' => $name] + self::given($options));
     }
 
     /** A workflow, with the draft being edited. */
@@ -1302,86 +1266,26 @@ final class Client
         return $this->send('GET', self::workflowPath($workflowId), null);
     }
 
-    /**
-     * Change a workflow's draft, name or status. Fields: name, definition (replaces the draft), status, test_version, domain_id, revision
-     * (the revision you read: a newer save answers 409 draft_changed). What is live does not change until you publish.
-     */
-    public function updateWorkflow(string $workflowId, array $fields): array
-    {
-        return $this->send('PUT', self::workflowPath($workflowId), self::given($fields));
-    }
-
-    /** Delete a workflow; one with live sessions is archived instead, so their results stay readable. */
-    public function deleteWorkflow(string $workflowId): array
-    {
-        return $this->send('DELETE', self::workflowPath($workflowId), null);
-    }
-
-    /** Publish the draft as the next version and make the workflow live. Options: revision (the draft revision you reviewed), note. */
-    public function publishWorkflow(string $workflowId, array $options = []): array
-    {
-        return $this->send('POST', self::workflowPath($workflowId) . '/publish', self::given($options));
-    }
-
-    /** Make an earlier published version live again. Options: live_version (the live version you looked at). */
-    public function publishWorkflowVersion(string $workflowId, int $version, array $options = []): array
-    {
-        return $this->send('POST', self::workflowPath($workflowId) . '/versions/' . $version . '/publish', self::given($options));
-    }
-
-    /**
-     * A sample app that runs the workflow. Filters: language ('node', 'python', 'aspnet', 'php', 'http'), embed ('redirect', 'modal', 'inline'),
-     * version, include_key (test keys), format: 'json' (the default here: an array with the files as text) or 'zip' (the bytes of a zip file).
-     *
-     * @return array|string
-     */
-    public function workflowSample(string $workflowId, array $filters = [])
-    {
-        $path = self::workflowPath($workflowId) . '/sample';
-        if (($filters['format'] ?? null) === 'zip') {
-            return $this->sendRaw($path . self::query($filters), 'application/zip');
-        }
-        return $this->send('GET', $path . self::query(['format' => 'json'] + $filters), null);
-    }
-
-    /** The running copies of a workflow's sample app. */
-    public function workflowSampleLinks(string $workflowId): array
-    {
-        return $this->send('GET', self::workflowPath($workflowId) . '/sample-links', null);
-    }
-
-    /** Open a running copy of the sample app, in the sandbox, at url. Options: embed, days (1 to 30). */
-    public function createWorkflowSampleLink(string $workflowId, array $options = []): array
-    {
-        return $this->send('POST', self::workflowPath($workflowId) . '/sample-links', self::given($options));
-    }
-
-    /** Revoke a running copy of the sample app. Its address stops working at once. */
-    public function deleteWorkflowSampleLink(string $workflowId, string $linkId): array
-    {
-        return $this->send('DELETE', self::idPath(self::workflowPath($workflowId) . '/sample-links', $linkId), null);
-    }
-
-    /** A workflow's sessions, newest first: live ones with a live key, test ones with a test key. Filters: reference, account_id, status, decision, link, limit, starting_after. */
+    /** A workflow's runs, newest first: live ones with a live key, test ones with a test key. Filters: reference, user_id, status, decision, link, limit, starting_after. */
     public function workflowRuns(string $workflowId, array $filters = []): array
     {
-        return $this->send('GET', self::workflowPath($workflowId) . '/sessions' . self::query($filters), null);
+        return $this->send('GET', self::workflowPath($workflowId) . '/runs' . self::query($filters), null);
     }
 
-    /** One session of a workflow: status, decision, score, reason_codes, steps and inputs. */
-    public function workflowRun(string $workflowId, string $sessionId): array
+    /** One run of a workflow: status, decision, score, reason_codes, steps and inputs. */
+    public function workflowRun(string $workflowId, string $runId): array
     {
-        return $this->send('GET', self::idPath(self::workflowPath($workflowId) . '/sessions', $sessionId), null);
+        return $this->send('GET', self::idPath(self::workflowPath($workflowId) . '/runs', $runId), null);
     }
 
     /**
      * Ask the customer to complete the $verifyWorkflow workflow, bound to this device session (the proof is only good for the same session).
      * Answer the request with the result's toProblem(): see StepUp.
      */
-    public function stepUp(string $sessionId, ?string $accountId = null): StepUp
+    public function stepUp(string $sessionId, ?string $userId = null): StepUp
     {
         self::required($sessionId, 'session id');
-        $run = $this->startWorkflow($this->verifyWorkflow(), ['session_id' => $sessionId, 'account_id' => $accountId, 'reference' => 'step_up']);
+        $run = $this->startWorkflow($this->verifyWorkflow(), ['session_id' => $sessionId, 'user_id' => $userId, 'reference' => 'step_up']);
         return new StepUp((string)$run['client_token'], (string)$run['url']);
     }
 
@@ -1445,49 +1349,15 @@ final class Client
         return $this->verifyWorkflow;
     }
 
-    /** Cancel a session of a workflow that the customer has not finished. The link stops working. */
-    public function cancelWorkflowRun(string $workflowId, string $sessionId): array
+    /** Cancel a run of a workflow that the customer has not finished. The link stops working. */
+    public function cancelWorkflowRun(string $workflowId, string $runId): array
     {
-        return $this->send('POST', self::idPath(self::workflowPath($workflowId) . '/sessions', $sessionId) . '/cancel', []);
-    }
-
-    /** Your saved themes for hosted pages, newest change first. */
-    public function workflowThemes(): array
-    {
-        return $this->send('GET', '/v1/workflow-themes', null);
-    }
-
-    /**
-     * Save a theme. $look: primary, background, text, accent, success, danger (#rrggbb), dark, radius, font, layout, button, mode, header,
-     * density, progress, logo, favicon. Use it in a workflow with brand ['theme' => $id].
-     */
-    public function createWorkflowTheme(string $name, array $look = []): array
-    {
-        self::required($name, 'name');
-        return $this->send('POST', '/v1/workflow-themes', ['name' => $name, 'look' => $look]);
-    }
-
-    /** A saved theme. */
-    public function workflowTheme(string $themeId): array
-    {
-        return $this->send('GET', self::idPath('/v1/workflow-themes', $themeId), null);
-    }
-
-    /** Change a theme. Fields: name, look (replaces the whole look). Workflows that use it do not change. */
-    public function updateWorkflowTheme(string $themeId, array $fields): array
-    {
-        return $this->send('PUT', self::idPath('/v1/workflow-themes', $themeId), self::given($fields));
-    }
-
-    /** Delete a theme. Workflows that use it keep their values. */
-    public function deleteWorkflowTheme(string $themeId): array
-    {
-        return $this->send('DELETE', self::idPath('/v1/workflow-themes', $themeId), null);
+        return $this->send('POST', self::idPath(self::workflowPath($workflowId) . '/runs', $runId) . '/cancel', []);
     }
 
     // Where offered.
 
-    /** Where offered: payments, newest first: live ones with a live key, test ones with a test key. Filters: status, reference, account_id, workflow_session_id, limit, starting_after. */
+    /** Where offered: payments, newest first: live ones with a live key, test ones with a test key. Filters: status, reference, user_id, run_id, limit, starting_after. */
     public function bankPayments(array $filters = []): array
     {
         return $this->send('GET', '/v1/bank-payments' . self::query($filters), null);
@@ -1638,6 +1508,11 @@ final class Client
         if ($key !== null) {
             $headers[] = 'Idempotency-Key: ' . $key;
         }
+        // The answer says it back: how a kept connection's answer is told apart.
+        $requestId = $this->kept !== null && !$this->transport ? 'req_' . bin2hex(random_bytes(16)) : null;
+        if ($requestId !== null) {
+            $headers[] = 'X-Request-Id: ' . $requestId;
+        }
         // An empty body, and an empty value of a field that holds an object, has to be {}, not [].
         $payload = $body === null ? null : json_encode($body === [] ? new \stdClass() : self::objects($body), JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $answer = $this->transport
@@ -1645,10 +1520,21 @@ final class Client
             : $this->http($method, $this->baseUrl . $path, $headers, $payload);
         [$status, $text] = $answer;
         $answered = isset($answer[2]) && is_array($answer[2]) ? array_change_key_case($answer[2], CASE_LOWER) : [];
+        // Without this call's id nothing says the next answer on the connection is the next call's: such a one is not kept. A reused
+        // connection may still hold an earlier answer; on a new one another id is a proxy's rewriting, and the answer is taken.
+        if ($requestId !== null && !in_array($requestId, array_map('trim', explode(',', $answered['x-request-id'] ?? '')), true)) {
+            if (isset($answered['x-request-id']) && !empty($answer[3])) {
+                $this->refuse('request');
+            }
+            $this->forget();
+        }
         if ($accept !== null && $status >= 200 && $status < 300) {
             return (string)$text;
         }
         $json = $text === '' ? [] : json_decode($text, true);
+        if ($requestId !== null && self::otherSession($json, $path, $body)) {
+            $this->refuse('session');
+        }
         if ($status < 200 || $status >= 300) {
             $code = is_array($json) && isset($json['error']) ? (string)$json['error'] : 'http_' . $status;
             $msg = is_array($json) && isset($json['message']) ? (string)$json['message'] : $text;
@@ -1662,9 +1548,32 @@ final class Client
         return is_array($json) ? $json : [];
     }
 
+    /** An answer that is not the one to this call: its connection is dropped, and the answer is never returned. */
+    private function refuse(string $other): void
+    {
+        $this->forget();
+        throw new SignetException(0, 'network_error', "Signet: the answer was for another $other");
+    }
+
+    /**
+     * True when the answer names a session, and not the one the call is about: the one in its path, or the one feedback names. A test key
+     * answers it in lower case.
+     * @param mixed $json
+     */
+    private static function otherSession($json, string $path, ?array $body): bool
+    {
+        if (strncmp($path, '/v1/sessions/', 13) === 0) {
+            $asked = rawurldecode(explode('/', explode('?', $path)[0])[3]);
+        } else {
+            $asked = $path === '/v1/feedback' ? ($body['session_id'] ?? null) : null;
+        }
+        $named = is_array($json) ? ($json['session_id'] ?? null) : null;
+        return $asked !== null && is_string($named) && strcasecmp(trim($named), trim((string)$asked)) !== 0;
+    }
+
     /** The fields whose value is a JSON object: an empty PHP array there is sent as {}. */
     private const OBJECT_FIELDS = ['metadata', 'expected', 'fixed', 'address', 'emphasis', 'credential', 'response', 'clientExtensionResults',
-        'counterparty', 'instrument', 'settings', 'options', 'definition', 'look'];
+        'counterparty', 'instrument', 'settings', 'options', 'definition', 'look', 'thresholds', 'weights', 'custom_factors'];
 
     /** $body with an empty array under an object field turned into {}, at any depth. */
     private static function objects(array $body): array
@@ -1685,36 +1594,99 @@ final class Client
         }
     }
 
+    /**
+     * Where cURL keeps the open connection between calls: a share, not a handle, so each call still has a handle of its own and nothing
+     * of one call is left for the next. A new one, with no connection, after KEPT_SECONDS idle or in a forked process.
+     * @return \CurlShareHandle|resource
+     */
+    private function share()
+    {
+        $idle = $this->kept->since !== 0 && hrtime(true) - $this->kept->since > self::KEPT_SECONDS * 1000000000;
+        if ($this->kept->share === null || $this->kept->pid !== getmypid() || $idle) {
+            $this->forget();
+            $this->kept->share = curl_share_init();
+            $this->kept->pid = getmypid();
+            curl_share_setopt($this->kept->share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
+        }
+        return $this->kept->share;
+    }
+
+    /** Lets go of the share, which closes its connection. */
+    private function forget(): void
+    {
+        $this->kept->share = null;
+        $this->kept->since = 0;
+    }
+
     /** @return array{0:int,1:string,2:array<string,string>} */
     private function http(string $method, string $url, array $headers, ?string $body): array
     {
         $received = [];
         if (function_exists('curl_init')) {
-            $ch = curl_init($url);
-            curl_setopt_array($ch, [
-                CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_TIMEOUT_MS => (int)($this->timeout * 1000), CURLOPT_CONNECTTIMEOUT_MS => (int)min(3000, $this->timeout * 1000),
-                CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$received): int {
-                    $i = strpos($line, ':');
-                    if ($i !== false) {
-                        $received[strtolower(trim(substr($line, 0, $i)))] = trim(substr($line, $i + 1));
-                    }
-                    return strlen($line);
-                },
-            ]);
-            if ($body !== null) {
-                curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            // PUT, PATCH and DELETE carry no Idempotency-Key, and cURL itself repeats a request whose kept connection turns out to be
+            // closed: they go on a connection of their own.
+            $keeps = $this->kept !== null && ($method === 'GET' || $method === 'POST');
+            $share = $keeps ? $this->share() : null;
+            $again = $keeps && $this->kept->since !== 0;   // a connection may be waiting
+            while (true) {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [
+                    CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_TIMEOUT_MS => (int)($this->timeout * 1000), CURLOPT_CONNECTTIMEOUT_MS => (int)min(3000, $this->timeout * 1000),
+                    CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$received): int {
+                        $i = strpos($line, ':');
+                        if ($i !== false) {
+                            $name = strtolower(trim(substr($line, 0, $i)));
+                            $value = trim(substr($line, $i + 1));
+                            // A proxy may add an X-Request-Id of its own beside the answer's: both are kept.
+                            $received[$name] = $name === 'x-request-id' && isset($received[$name]) ? $received[$name] . ', ' . $value : $value;
+                        }
+                        return strlen($line);
+                    },
+                ]);
+                if ($share !== null) {
+                    curl_setopt($ch, CURLOPT_SHARE, $share);
+                }
+                if ($body !== null) {
+                    curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+                }
+                $text = curl_exec($ch);
+                // cURL makes the one retry itself when a kept connection ends before an answer, on a new connection (NUM_CONNECTS counts
+                // it). Where it gives up without that (a refused send, or 16, an HTTP/2 connection closed on it) the retry is made here,
+                // so there is never more than one extra send.
+                if ($text !== false || !$again || !in_array(curl_errno($ch), [CURLE_SEND_ERROR, 16], true)
+                    || curl_getinfo($ch, CURLINFO_HEADER_SIZE) !== 0 || curl_getinfo($ch, CURLINFO_NUM_CONNECTS) !== 0) {
+                    break;
+                }
+                self::closeCurl($ch);
+                unset($ch);
+                $this->forget();
+                [$share, $again] = [$this->share(), false];
             }
-            $text = curl_exec($ch);
             if ($text === false) {
                 $err = curl_error($ch);
                 $timedOut = curl_errno($ch) === CURLE_OPERATION_TIMEDOUT;
                 self::closeCurl($ch);
+                unset($ch);
+                if ($keeps) {
+                    $this->forget();   // a failed call's connection is never used again
+                }
                 throw new SignetException(0, $timedOut ? 'timeout' : 'network_error', $err);
             }
             $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            $reused = curl_getinfo($ch, CURLINFO_NUM_CONNECTS) === 0;
+            // An answer that came before the whole body was sent leaves the server waiting for the rest: not a connection to keep.
+            $unsent = $body !== null && curl_getinfo($ch, CURLINFO_SIZE_UPLOAD) < strlen($body);
             self::closeCurl($ch);
-            return [$status, (string)$text, $received];
+            unset($ch);
+            if ($keeps) {
+                if ($status < 200 || $unsent) {
+                    $this->forget();
+                } else {
+                    $this->kept->since = hrtime(true);
+                }
+            }
+            return [$status, (string)$text, $received, $keeps && $reused];
         }
         $ctx = stream_context_create(['http' => [
             'method' => $method, 'header' => implode("\r\n", $headers), 'content' => $body ?? '', 'timeout' => $this->timeout, 'ignore_errors' => true,
@@ -1760,6 +1732,43 @@ final class StepUp
     public function toProblem(): array
     {
         return ['type' => self::PROBLEM_TYPE, 'title' => 'Verification required', 'status' => 403, 'verification_token' => $this->token, 'verification_url' => $this->url];
+    }
+}
+
+final class SealedResult
+{
+    /**
+     * Open what Signet.getResult() returned on the page: the session's assessment, as assess() answers it, decoded as an array.
+     * $keys: your result key ("rk_live_..." or "rk_test_..."), or a list of them while a rotated one still counts. Null unless it was
+     * sealed with one of them, for $sessionId, at most $maxAgeSeconds ago. Needs the openssl and zlib extensions.
+     */
+    public static function open(string $sealed, $keys, string $sessionId, int $maxAgeSeconds = 120, ?int $now = null): ?array
+    {
+        $raw = self::b64($sealed);
+        if ($raw === null || strlen($raw) < 34 || ord($raw[0]) !== 1 || !function_exists('openssl_decrypt') || !function_exists('gzinflate')) {
+            return null;
+        }
+        foreach (is_array($keys) ? $keys : [$keys] as $k) {
+            $key = self::b64((string)preg_replace('/^rk_(live|test)_/', '', (string)$k));
+            if ($key === null || strlen($key) !== 32 || substr(hash('sha256', $key, true), 0, 4) !== substr($raw, 1, 4)) {
+                continue;
+            }
+            $plain = openssl_decrypt(substr($raw, 17, -16), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, substr($raw, 5, 12), substr($raw, -16), substr($raw, 0, 17));
+            $json = $plain === false ? false : @gzinflate($plain);
+            $body = $json === false ? null : json_decode($json, true);
+            if (!is_array($body) || !isset($body['sealed_at'], $body['result']) || ($body['session_id'] ?? null) !== $sessionId) {
+                return null;
+            }
+            $age = ($now ?? time()) - (int)$body['sealed_at'];
+            return $age <= $maxAgeSeconds && $age >= -30 && is_array($body['result']) ? $body['result'] : null;
+        }
+        return null;
+    }
+
+    private static function b64(string $s): ?string
+    {
+        $d = base64_decode(strtr($s, '-_', '+/') . str_repeat('=', (4 - strlen($s) % 4) % 4), true);
+        return $d === false ? null : $d;
     }
 }
 

@@ -10,7 +10,9 @@
         "ext-json": "*"
     },
     "suggest": {
-        "ext-curl": "Sends requests with cURL; without it the SDK uses PHP streams."
+        "ext-curl": "Sends requests with cURL; without it the SDK uses PHP streams.",
+        "ext-openssl": "Opens sealed results (SealedResult::open).",
+        "ext-zlib": "Opens sealed results (SealedResult::open)."
     },
     "autoload": {
         "files": ["src/Signet.php"]
