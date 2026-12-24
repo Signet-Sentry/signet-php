@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.1.0';
+    public const VERSION = '2.2.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -88,6 +88,8 @@ final class Client
     private int $maxRetries;
     private float $retryDelay;
     private ?string $idempotencyKey = null;
+    /** How long one call may take with its retries, in seconds: check() sets it. */
+    private float $all = INF;
     private ?string $verifyWorkflow;
     /** @var array<string,float> Proofs this process accepted, until they would be too old anyway: a proof opens one request. */
     private static array $usedProofs = [];
@@ -169,6 +171,41 @@ final class Client
             $body['profile'] = $this->profile;
         }
         return $this->send('POST', self::idPath('/v1/sessions', $sessionId), $body);
+    }
+
+    /**
+     * The whole server step in one call, for the request this script answers. The session ID (Signet.send's header, else the form's
+     * signet_session_id), the IP and the User-Agent are read from PHP's $_SERVER and $_POST. $details: what assess() takes; a session_id,
+     * ip or user_agent there is used instead (a session ID in a JSON body, the visitor's address behind a CDN). It never throws and waits
+     * about 5 seconds at most for an answer. Returns the assessment with 'checked' => true. With no session ID or no answer, 'decision' is
+     * 'allow', or the 'fallback' in $details, 'checked' is false, 'error' says why, and PHP's error log gets a line.
+     * With $verifyWorkflow set, a review has 'step_up': answer the request with it (status 403, as JSON) and Signet.send in the browser
+     * asks the customer to verify, then sends the request again. That one is answered 'allow' with 'verified' => true. A review whose
+     * 'step_up' is null is one nobody could verify.
+     */
+    public function check(array $details = []): array
+    {
+        $text = static fn($value): string => is_string($value) ? $value : '';
+        $sessionId = $text($details['session_id'] ?? null) ?: $text($_SERVER['HTTP_X_SIGNET_SESSION'] ?? null) ?: $text($_POST['signet_session_id'] ?? null);
+        $answer = ['decision' => $details['fallback'] ?? 'allow', 'checked' => false, 'error' => null, 'verified' => false, 'step_up' => null];
+        unset($details['session_id'], $details['fallback']);
+        $quick = clone $this;
+        [$quick->timeout, $quick->all] = [min($this->timeout, 3.0), 5.0];
+        try {
+            $answer = ['checked' => true] + $quick->assess($sessionId, $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]) + $answer;
+            if ($answer['decision'] === 'review' && $this->verifyWorkflow !== null && $this->verifyWorkflow !== '') {
+                if ($quick->checkStepUp($text($_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null), $sessionId)) {
+                    $answer = ['decision' => 'allow', 'verified' => true] + $answer;
+                } else {
+                    $answer['step_up'] = $quick->stepUp($sessionId, $details['user_id'] ?? null)->toProblem();
+                }
+            }
+        } catch (\Throwable $e) {
+            $answer['error'] = $sessionId === '' ? 'no_session' : ($e instanceof SignetException ? $e->errorCode : 'error');
+            error_log('Signet: ' . ($answer['checked'] ? 'the customer could not be asked to verify' : 'not checked, so the decision is "' . $answer['decision'] . '"')
+                . ' (' . $answer['error'] . '): ' . $e->getMessage());
+        }
+        return $answer;
     }
 
     /**
@@ -327,7 +364,7 @@ final class Client
 
     /**
      * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories. A match is
-     * a lead, not a finding. To screen a Signet Customers customer and keep the result as their evidence, pass null for the name and
+     * a lead for a person to check. To screen a Signet Customers customer and keep the result as their evidence, pass null for the name and
      * customer_id in $options.
      */
     public function screenName(?string $name, array $options = []): array
@@ -1031,6 +1068,30 @@ final class Client
         return $this->sendRaw(self::idPath('/v1/verifications', $verificationId) . '/images/' . rawurlencode($kind), 'image/jpeg, image/png');
     }
 
+    /** A verification's check record: a PDF for your files, as its bytes. Every download is written to the audit trail. Once the personal data was erased it answers 410. */
+    public function verificationRecord(string $verificationId): string
+    {
+        return $this->sendRaw(self::idPath('/v1/verifications', $verificationId) . '/record', 'application/pdf');
+    }
+
+    /** A customer's check record: a PDF for your files, as its bytes. Every download is written to the audit trail. */
+    public function customerRecord(string $customerId): string
+    {
+        return $this->sendRaw(self::idPath('/v1/customers', $customerId) . '/record', 'application/pdf');
+    }
+
+    /** A workflow run's check record: a PDF for your files, as its bytes. */
+    public function workflowRunRecord(string $workflowId, string $runId): string
+    {
+        return $this->sendRaw(self::idPath(self::idPath('/v1/workflows', $workflowId) . '/runs', $runId) . '/record', 'application/pdf');
+    }
+
+    /** A bank link's check record: a PDF for your files, as its bytes. */
+    public function bankLinkRecord(string $linkId): string
+    {
+        return $this->sendRaw(self::idPath('/v1/bank/links', $linkId) . '/record', 'application/pdf');
+    }
+
     /**
      * Check an approved person again later with a live selfie: the answer is a new verification with its url. Options: reason, return_url.
      * Works where it is offered, for a person who agreed to it.
@@ -1278,7 +1339,7 @@ final class Client
         return $this->send('GET', self::workflowPath($workflowId) . '/runs' . self::query($filters), null);
     }
 
-    /** One run of a workflow: status, decision, score, reason_codes, steps and inputs. */
+    /** One run of a workflow: status, decision, risk_score, reason_codes, steps and inputs. */
     public function workflowRun(string $workflowId, string $runId): array
     {
         return $this->send('GET', self::idPath(self::workflowPath($workflowId) . '/runs', $runId), null);
@@ -1464,12 +1525,13 @@ final class Client
     private function call(string $method, string $path, ?array $body, ?string $accept)
     {
         $key = $method === 'POST' ? ($this->idempotencyKey ?? self::newKey()) : null;
+        $until = microtime(true) + $this->all;
         for ($attempt = 0; ; $attempt++) {
             try {
-                return $this->once($method, $path, $body, $key, $accept);
+                return $this->once($method, $path, $body, $key, $accept, min($this->timeout, max(0.05, $until - microtime(true))));
             } catch (SignetException $e) {
                 $wait = $attempt < $this->maxRetries ? self::retryWait($e, $attempt, $this->retryDelay) : null;
-                if ($wait === null) {
+                if ($wait === null || microtime(true) + $wait >= $until) {
                     throw $e;
                 }
                 usleep((int)round($wait * 1000000));
@@ -1503,7 +1565,7 @@ final class Client
     }
 
     /** @return array|string */
-    private function once(string $method, string $path, ?array $body, ?string $key, ?string $accept = null)
+    private function once(string $method, string $path, ?array $body, ?string $key, ?string $accept, float $timeout)
     {
         $headers = [
             'Authorization: Bearer ' . $this->secretKey,
@@ -1523,7 +1585,7 @@ final class Client
         $payload = $body === null ? null : json_encode($body === [] ? new \stdClass() : self::objects($body), JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $answer = $this->transport
             ? ($this->transport)($method, $this->baseUrl . $path, $headers, $payload)
-            : $this->http($method, $this->baseUrl . $path, $headers, $payload);
+            : $this->http($method, $this->baseUrl . $path, $headers, $payload, $timeout);
         [$status, $text] = $answer;
         $answered = isset($answer[2]) && is_array($answer[2]) ? array_change_key_case($answer[2], CASE_LOWER) : [];
         // Without this call's id nothing says the next answer on the connection is the next call's: such a one is not kept. A reused
@@ -1625,7 +1687,7 @@ final class Client
     }
 
     /** @return array{0:int,1:string,2:array<string,string>} */
-    private function http(string $method, string $url, array $headers, ?string $body): array
+    private function http(string $method, string $url, array $headers, ?string $body, float $timeout): array
     {
         $received = [];
         if (function_exists('curl_init')) {
@@ -1635,11 +1697,15 @@ final class Client
             $share = $keeps ? $this->share() : null;
             $again = $keeps && $this->kept->since !== 0;   // a connection may be waiting
             while (true) {
+                $old = false;   // the answer is HTTP/1: HTTP/2 says itself where an answer ends
                 $ch = curl_init($url);
                 curl_setopt_array($ch, [
                     CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_TIMEOUT_MS => (int)($this->timeout * 1000), CURLOPT_CONNECTTIMEOUT_MS => (int)min(3000, $this->timeout * 1000),
-                    CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$received): int {
+                    CURLOPT_TIMEOUT_MS => (int)($timeout * 1000), CURLOPT_CONNECTTIMEOUT_MS => (int)min(3000, $timeout * 1000),
+                    CURLOPT_HEADERFUNCTION => static function ($ch, string $line) use (&$received, &$old): int {
+                        if (strncmp($line, 'HTTP/', 5) === 0) {
+                            $old = strncmp($line, 'HTTP/1', 6) === 0;
+                        }
                         $i = strpos($line, ':');
                         if ($i !== false) {
                             $name = strtolower(trim(substr($line, 0, $i)));
@@ -1685,6 +1751,12 @@ final class Client
             $unsent = $body !== null && curl_getinfo($ch, CURLINFO_SIZE_UPLOAD) < strlen($body);
             self::closeCurl($ch);
             unset($ch);
+            if ($old && self::cutOff($status, (string)$text, $received)) {
+                if ($keeps) {
+                    $this->forget();
+                }
+                throw new SignetException(0, 'network_error', 'Signet: the answer was cut off');
+            }
             if ($keeps) {
                 if ($status < 200 || $unsent) {
                     $this->forget();
@@ -1695,7 +1767,7 @@ final class Client
             return [$status, (string)$text, $received, $keeps && $reused];
         }
         $ctx = stream_context_create(['http' => [
-            'method' => $method, 'header' => implode("\r\n", $headers), 'content' => $body ?? '', 'timeout' => $this->timeout, 'ignore_errors' => true,
+            'method' => $method, 'header' => implode("\r\n", $headers), 'content' => $body ?? '', 'timeout' => $timeout, 'ignore_errors' => true,
         ]]);
         $text = @file_get_contents($url, false, $ctx);
         if ($text === false) {
@@ -1709,7 +1781,20 @@ final class Client
                 $received[strtolower(trim(substr($h, 0, $i)))] = trim(substr($h, $i + 1));
             }
         }
+        if (self::cutOff($status, $text, $received)) {
+            throw new SignetException(0, 'network_error', 'Signet: the answer was cut off');
+        }
         return [$status, $text, $received];
+    }
+
+    /**
+     * True for an empty success whose head never said it was empty: cURL and PHP streams take a connection closed inside the headers for
+     * their end.
+     */
+    private static function cutOff(int $status, string $text, array $headers): bool
+    {
+        return $text === '' && $status >= 200 && $status < 300 && $status !== 204 && ($headers['content-length'] ?? '') !== '0'
+            && stripos($headers['transfer-encoding'] ?? '', 'chunked') === false;
     }
 }
 

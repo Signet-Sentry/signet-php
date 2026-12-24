@@ -9,9 +9,15 @@ composer require signetsentry/signet
 
 ```php
 $signet = new \Signet\Client(getenv('SIGNET_SECRET_KEY'));
-$v = $signet->assess($_POST['signet_session_id'], ['event' => 'signup', 'ip' => $_SERVER['REMOTE_ADDR'], 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]);
+
+$v = $signet->check(['event' => 'signup', 'email' => $email]);
 if ($v['decision'] === 'deny') { http_response_code(403); exit; }
 ```
+
+`check` (new in 2.2.0) reads the session ID, IP and User-Agent from `$_SERVER` and `$_POST`, waits about 5 seconds at most and never throws.
+With no session ID or no answer, `decision` is `'allow'` or the `fallback` you pass, `checked` is `false`, `error` says why and PHP's error log
+gets a line. A session ID from a JSON body goes in as `session_id`, and behind a CDN the visitor's address as `ip`. Under Octane, Swoole or
+RoadRunner pass both and `user_agent`: PHP's own variables are empty there. `assess($sessionId, [...])` asks the same and throws when there is no answer.
 
 Errors are `\Signet\SignetException` with `status`, `errorCode`, `param`, `requestId` and `retryable`. Calls that are safe to repeat are
 retried twice by default, and every POST carries an idempotency key. Guides and the full list of calls: https://signetsentry.com/guide.
@@ -26,10 +32,9 @@ This option is new in 2.0.0.
 $signet = new \Signet\Client(getenv('SIGNET_SECRET_KEY'), reuseConnections: true);   // PHP 7.4: it is the constructor's ninth argument
 ```
 
-A call then uses the HTTPS connection the call before it opened, which saves the round trips of opening one. It is off by default in this
-release and will be on by default in the next. It needs cURL, and has no effect with your own `$transport`. Keep one client and pass it
-around instead of making one per call. A proxy or gateway that changes the `X-Request-Id` header costs only the speed: the connection
-is then not kept.
+A call then uses the HTTPS connection the call before it opened, which saves the round trips of opening one. It is off by default. It
+needs cURL, and has no effect with your own `$transport`. Keep one client and pass it around instead of making one per call. A proxy or
+gateway that changes the `X-Request-Id` header costs only the speed: the connection is then not kept.
 
 What you gain depends on how long your process lives. Under PHP-FPM, or any setup that starts afresh for each web request, the connection
 ends with the request: only the second and later calls of one request are faster, and a request that makes one call gains nothing. A
@@ -46,17 +51,20 @@ $signet->feedback(['session_id' => $sessionId, 'verified' => true, 'verified_on'
 
 ## Step up on review
 
-Pass the workflow (a `wf_` id) as `$verifyWorkflow`, the constructor's last argument, and, instead of refusing a review, ask the customer
-to verify. In the browser, send the request with `Signet.send` (same arguments as `fetch`): it opens the verification and sends the
+Pass the workflow (a `wf_` id) as `verifyWorkflow` (`new \Signet\Client($key, verifyWorkflow: 'wf_...')`; in PHP 7.4 it is the constructor's
+last argument) and, instead of refusing a review, ask the customer to verify. In the browser, send the request with `Signet.send` (same arguments as `fetch`): it opens the verification and sends the
 request again with the proof.
 
 ```php
-$proof = $_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null;
-if ($v['decision'] === 'review' && !$signet->checkStepUp($proof, $sessionId)) {
-    http_response_code(403); header('Content-Type: application/problem+json'); header('Cache-Control: no-store');
-    exit(json_encode($signet->stepUp($sessionId, $userId)->toProblem()));
+$v = $signet->check(['event' => 'checkout', 'user_id' => $userId]);
+if ($v['step_up']) {   // ask the customer to verify; the next request is 'allow', with 'verified' => true
+    http_response_code(403); header('Content-Type: application/json');
+    exit(json_encode($v['step_up']));
 }
 ```
+
+A review whose `step_up` is `null` is one nobody could verify. `stepUp` and `checkStepUp` are the two halves, for a flow of your own.
+
 What `Signet.getResult()` returns on the page opens with `\Signet\SealedResult::open($sealed, getenv('SIGNET_RESULT_KEY'), $sessionId)`:
 the same answer as `assess`, or `null` when the key, the session or its age (two minutes at most) does not match. Accept each session id once on your side: a result opens for two minutes and nothing else stops it being posted twice.
 
