@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.3.0';
+    public const VERSION = '2.4.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -417,6 +417,22 @@ final class Client
     {
         self::required($phone, 'phone');
         return $this->send('POST', '/v1/checks/phone', ['phone' => $phone] + self::given($options));
+    }
+
+    /** What is known about an IP address, without a visit from it: decision, vpn, proxy, tor, ip_info and what it did on your account. */
+    public function checkIp(string $ip): array
+    {
+        self::required($ip, 'ip');
+        return $this->send('POST', '/v1/checks/ip', ['ip' => $ip]);
+    }
+
+    /** Check up to 100 IP addresses in one call. Returns ['data' => [one result for each address, in order], 'assessments_used', 'flagged']. */
+    public function checkIps(array $ips): array
+    {
+        if ($ips === []) {
+            throw new \InvalidArgumentException('Signet: ips must be a non-empty list');
+        }
+        return $this->send('POST', '/v1/checks/ip', ['items' => array_map(static fn($ip) => ['ip' => $ip], array_values($ips))]);
     }
 
     /** Signet Link Risk: is this link safe to show or follow? Options: session_id. */
@@ -1042,8 +1058,8 @@ final class Client
 
     /**
      * Your account's sessions, newest first, inside your retention period: data, has_more and test. Filters (all optional): visitor_id,
-     * user_id, ip (an address or a range such as 203.0.113.0/24), asn, country, platform, app_id, origin, decision, min_risk_score, reason_code,
-     * from, to, test, limit (1 to 100), starting_after, and each smart signal by its key ('vpn' => true, 'bot' => 'ai_agent'). While has_more
+     * user_id, ip (an address or a range such as 203.0.113.0/24), asn, country, platform, app_id, origin, proximity_id, decision, min_risk_score,
+     * reason_code, from, to, test, limit (1 to 100), starting_after, and each smart signal by its key ('vpn' => true, 'bot' => 'ai_agent'). While has_more
      * is true, pass the last session_id as starting_after with the same filters. Uses none of your allowance.
      */
     public function searchSessions(array $filters = []): array

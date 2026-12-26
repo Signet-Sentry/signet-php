@@ -24,6 +24,11 @@ retried twice by default, and every POST carries an idempotency key. Guides and 
 
 Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; `undoSplit($sessionId)` takes it back.
 
+## New in 2.4.0
+
+[IP address checks](https://signetsentry.com/guide/network#ip-check): `checkIp($ip)` answers what is known about an address without a visit from it,
+and `checkIps($ips)` takes up to 100.
+
 ## New in 2.3.0
 
 | | Starts with |
