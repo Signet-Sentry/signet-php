@@ -24,6 +24,18 @@ retried twice by default, and every POST carries an idempotency key. Guides and 
 
 Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; `undoSplit($sessionId)` takes it back.
 
+## New in 2.3.0
+
+| | Starts with |
+|---|---|
+| [Session Lock](https://signetsentry.com/guide/trusted-devices#session-lock): a stolen session cookie is no use in another browser | `lockSession($userId, $sessionId)` |
+| [Caller Check](https://signetsentry.com/guide/caller-check): is the person on the phone your customer? | `createCallerCheck($userId, ['topic' => ...])` |
+| [Seller Check](https://signetsentry.com/guide/seller-check): what a marketplace has to have on file about a seller | `createSeller($reference, $email)` |
+| [In-store pickup](https://signetsentry.com/guide/store-checks#pickups): does the ID shown have the name on the order? | `createPickup($orderId, $name)` |
+
+`sendWorkflowEvent($workflowId, $runId, $event)` tells a run that waits for your shop to go on, and `scenarios('verification')` lists the
+outcomes a test ID check can simulate.
+
 ## Keep the connection open
 
 This option is new in 2.0.0.

@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.2.0';
+    public const VERSION = '2.3.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -189,8 +189,7 @@ final class Client
         $sessionId = $text($details['session_id'] ?? null) ?: $text($_SERVER['HTTP_X_SIGNET_SESSION'] ?? null) ?: $text($_POST['signet_session_id'] ?? null);
         $answer = ['decision' => $details['fallback'] ?? 'allow', 'checked' => false, 'error' => null, 'verified' => false, 'step_up' => null];
         unset($details['session_id'], $details['fallback']);
-        $quick = clone $this;
-        [$quick->timeout, $quick->all] = [min($this->timeout, 3.0), 5.0];
+        $quick = $this->quick();
         try {
             $answer = ['checked' => true] + $quick->assess($sessionId, $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]) + $answer;
             if ($answer['decision'] === 'review' && $this->verifyWorkflow !== null && $this->verifyWorkflow !== '') {
@@ -206,6 +205,14 @@ final class Client
                 . ' (' . $answer['error'] . '): ' . $e->getMessage());
         }
         return $answer;
+    }
+
+    /** The same client for a call a visitor waits for: 5 seconds at most, with its retries. */
+    private function quick(): self
+    {
+        $quick = clone $this;
+        [$quick->timeout, $quick->all] = [min($this->timeout, 3.0), 5.0];
+        return $quick;
     }
 
     /**
@@ -240,7 +247,7 @@ final class Client
 
     /**
      * A visitor as your dashboard shows it: first_seen_at, last_seen_at, visits, answer, confidence_level, recognized_by, device and the last 20 sessions
-     * (recent, newest first, each with what changed since the one before). No score and no decision: use assess. Uses no credits.
+     * (recent, newest first, each with what changed since the one before). No score and no decision: use assess. Uses none of your allowance.
      */
     public function visitor(string $visitorId): array
     {
@@ -322,6 +329,34 @@ final class Client
     public function recovery(string $recoveryId): array
     {
         return $this->send('GET', '/v1/recoveries/' . rawurlencode($recoveryId), null);
+    }
+
+    /**
+     * In-store pickup: tell your shop who will collect an order. Staff look $orderId up on their phone; $name is the first and last name of who
+     * collects it. Options: user_id, minimum_age (13 to 99). Sending the same order again changes it.
+     */
+    public function createPickup(string $orderId, string $name, array $options = []): array
+    {
+        self::required($orderId, 'order id');
+        return $this->send('POST', '/v1/pickups', ['order_id' => $orderId, 'name' => $name] + self::given($options));
+    }
+
+    /** Pickups, newest first. Filters: order_id, limit, starting_after. */
+    public function pickups(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/pickups' . self::query($filters), null);
+    }
+
+    /** A pickup: whether it was collected, and what was said of the ID. */
+    public function pickup(string $pickupId): array
+    {
+        return $this->send('GET', self::idPath('/v1/pickups', $pickupId), null);
+    }
+
+    /** Cancel a pickup. The order leaves the phones at once, and its name is deleted. */
+    public function cancelPickup(string $pickupId): array
+    {
+        return $this->send('POST', self::idPath('/v1/pickups', $pickupId) . '/cancel', []);
     }
 
     /**
@@ -576,6 +611,65 @@ final class Client
     }
 
     /**
+     * Seller Check: a marketplace adds a seller, who is asked for their ID, tax number, bank account and contact details, and again each year.
+     * $reference: your own id for them. Options: workflow_id. The answer's request.url is the seller's own link: pass it on to them alone.
+     */
+    public function createSeller(string $reference, string $email, array $options = []): array
+    {
+        self::required($reference, 'reference');
+        self::required($email, 'email');
+        return $this->send('POST', '/v1/sellers', ['reference' => $reference, 'email' => $email] + self::given($options));
+    }
+
+    /** A seller: where each part stands, what is on file (the numbers by their last four digits) and the last request. */
+    public function seller(string $sellerId): array
+    {
+        return $this->send('GET', self::idPath('/v1/sellers', $sellerId), null);
+    }
+
+    /** Your sellers, newest first. Filters: status, reference, limit, starting_after. */
+    public function sellers(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/sellers' . self::query($filters), null);
+    }
+
+    /**
+     * Change a seller. Fields: email, or status 'closed' when they do not sell with you any more.
+     */
+    public function updateSeller(string $sellerId, array $fields): array
+    {
+        return $this->send('PATCH', self::idPath('/v1/sellers', $sellerId), self::given($fields));
+    }
+
+    /** Ask a seller again now. Options: parts (what to ask for even if it is on file), workflow_id. */
+    public function recheckSeller(string $sellerId, array $options = []): array
+    {
+        return $this->send('POST', self::idPath('/v1/sellers', $sellerId) . '/recheck', self::given($options));
+    }
+
+    /** A person of yours looked at a part of the record. $outcome: 'approved' or 'declined', with an optional note. */
+    public function reviewSeller(string $sellerId, string $part, string $outcome, ?string $note = null): array
+    {
+        self::required($part, 'part');
+        if ($outcome !== 'approved' && $outcome !== 'declined') {
+            throw new \InvalidArgumentException("Signet: outcome must be 'approved' or 'declined'");
+        }
+        return $this->send('POST', self::idPath('/v1/sellers', $sellerId) . '/review', self::given(['part' => $part, 'outcome' => $outcome, 'note' => $note]));
+    }
+
+    /** What happened to a seller's record, oldest first. */
+    public function sellerAudit(string $sellerId): array
+    {
+        return $this->send('GET', self::idPath('/v1/sellers', $sellerId) . '/audit', null);
+    }
+
+    /** Delete a seller's record, its audit trail and the last run at once. */
+    public function deleteSeller(string $sellerId): array
+    {
+        return $this->send('DELETE', self::idPath('/v1/sellers', $sellerId), null);
+    }
+
+    /**
      * Signet Transaction Monitoring: send a transaction and get its decision. Fields: external_id (yours; sending it again updates it), customer,
      * amount, currency, type, direction, status, method, occurred_at, instrument, counterparty, session_id, ip, country, shipping_address, billing_address, metadata.
      */
@@ -631,8 +725,8 @@ final class Client
 
     /**
      * Signet Workflows: start a session of a published workflow and send the customer to url. Options: reference, user_id, session_id,
-     * email, phone, name, url, campaign, amount, currency, locale, return_url, payee, new_payee, and draft (true, with a test key: run the
-     * unpublished draft instead).
+     * email, phone, name, url, campaign, amount, currency, description (what the customer confirms), locale, return_url, payee, new_payee,
+     * and draft (true, with a test key: run the unpublished draft instead).
      */
     public function startWorkflow(string $workflowId, array $options = []): array
     {
@@ -915,7 +1009,7 @@ final class Client
         return $this->send('GET', '/v1/privacy/export' . self::query($identifiers), null);
     }
 
-    /** A session's last assessment, as assess answered it, without scoring it again. Uses no credits. */
+    /** A session's last assessment, as assess answered it, without scoring it again. Uses none of your allowance. */
     public function session(string $sessionId): array
     {
         return $this->send('GET', self::idPath('/v1/sessions', $sessionId), null);
@@ -950,7 +1044,7 @@ final class Client
      * Your account's sessions, newest first, inside your retention period: data, has_more and test. Filters (all optional): visitor_id,
      * user_id, ip (an address or a range such as 203.0.113.0/24), asn, country, platform, app_id, origin, decision, min_risk_score, reason_code,
      * from, to, test, limit (1 to 100), starting_after, and each smart signal by its key ('vpn' => true, 'bot' => 'ai_agent'). While has_more
-     * is true, pass the last session_id as starting_after with the same filters. Uses no credits.
+     * is true, pass the last session_id as starting_after with the same filters. Uses none of your allowance.
      */
     public function searchSessions(array $filters = []): array
     {
@@ -1017,7 +1111,7 @@ final class Client
 
     /**
      * Test keys: the sandbox scenarios you can ask for. $product: 'customer' (the sandbox customers a test key can read, and what a test upsert can ask for),
-     * 'transaction' (send customer test_<id>) or 'photo_proof' (the outcomes a test photo proof can simulate).
+     * 'transaction' (send customer test_<id>), 'photo_proof' or 'verification' (the outcomes a test photo proof or verification can simulate).
      */
     public function scenarios(string $product): array
     {
@@ -1266,6 +1360,163 @@ final class Client
         return $this->send('DELETE', self::userPath($userId, 'devices'), null);
     }
 
+    /**
+     * Caller Check: someone on the phone says they are a customer of yours, $userId (your own id of that customer). Options: topic (what the
+     * call is about: sign_in, contact_details, payment_details or order), page_url (a page of your own site to ask on). Send the answer's url
+     * to your customer the way you always reach them, never to an address or number the caller gives you.
+     */
+    public function createCallerCheck(string $userId, array $options = []): array
+    {
+        self::required($userId, 'user id');
+        return $this->send('POST', '/v1/caller-checks', ['user_id' => $userId] + self::given($options));
+    }
+
+    /** Caller checks, newest first. Filters: user_id, limit, starting_after. */
+    public function callerChecks(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/caller-checks' . self::query($filters), null);
+    }
+
+    /** A caller check. Go by the last answer until expires_at: your customer may say after all that they did not call. */
+    public function callerCheck(string $callerCheckId): array
+    {
+        return $this->send('GET', self::idPath('/v1/caller-checks', $callerCheckId), null);
+    }
+
+    /** The number the caller read to you. status is confirmed when it is the one on your customer's screen. Never tell the caller the number. */
+    public function confirmCallerCheck(string $callerCheckId, string $code): array
+    {
+        return $this->send('POST', self::idPath('/v1/caller-checks', $callerCheckId) . '/confirm', ['code' => $code]);
+    }
+
+    /** The cookie a browser with a key of its own renews by itself: its name, how long it lasts, and the attributes it is set with, always the same. */
+    private const LOCK_COOKIE = '__Host-signet-lock';
+    private const LOCK_SECONDS = 600;
+    private const LOCK_ATTRIBUTES = 'Path=/; Secure; HttpOnly; SameSite=Lax';
+
+    /**
+     * Tie a sign-in of yours to the browser it was made in, so that its cookie is no use in another. $sessionId is that of the
+     * page the person signed in on. Keep the answer's id in your own session, and send sessionLockHeaders($answer, $path) with your answer to
+     * the sign-in. The error key_not_registered means that this browser holds no key: go on without a lock.
+     */
+    public function lockSession(string $userId, string $sessionId): array
+    {
+        self::required($sessionId, 'session id');
+        return $this->send('POST', self::userPath($userId, 'session-locks'), ['session_id' => $sessionId]);
+    }
+
+    /** A user's locks, most recently used first. */
+    public function sessionLocks(string $userId): array
+    {
+        return $this->send('GET', self::userPath($userId, 'session-locks'), null);
+    }
+
+    /** Where offered: a nonce for the page, which signs it with Signet.prove(nonce). Good once, for five minutes. */
+    public function sessionLockNonce(string $userId, string $sessionLockId): array
+    {
+        return $this->send('POST', self::idPath(self::userPath($userId, 'session-locks'), $sessionLockId) . '/nonces', []);
+    }
+
+    /**
+     * Is this request from the browser the sign-in was tied to? $proof is what Signet.prove(nonce) gave the page. Go on only
+     * when verified is true, and refuse the request when this throws; reason says what was wrong.
+     */
+    public function verifySessionProof(string $userId, string $sessionLockId, ?string $proof): array
+    {
+        return $this->send('POST', self::idPath(self::userPath($userId, 'session-locks'), $sessionLockId) . '/check', ['proof' => $proof]);
+    }
+
+    /** End one lock. Call it when the person signs out. */
+    public function removeSessionLock(string $userId, string $sessionLockId): array
+    {
+        return $this->send('DELETE', self::idPath(self::userPath($userId, 'session-locks'), $sessionLockId), null);
+    }
+
+    /** End every lock of a user. */
+    public function removeAllSessionLocks(string $userId): array
+    {
+        return $this->send('DELETE', self::userPath($userId, 'session-locks'), null);
+    }
+
+    /**
+     * The header that asks a browser with Device Bound Session Credentials to make a key of its own for this sign-in, as
+     * [name => value]. $lock is what lockSession answered; $path is where your site answers with sessionLockRoute. Other browsers ignore it.
+     */
+    public function sessionLockHeaders(array $lock, string $path): array
+    {
+        self::required((string)($lock['nonce'] ?? ''), 'lock (what lockSession answered)');
+        if (!preg_match('~^/[!#-\[\]-\~]*$~D', $path)) {
+            throw new \InvalidArgumentException('Signet: path is required (the address of your route, such as /session-lock)');
+        }
+        return ['Secure-Session-Registration' => '(ES256 RS256);path="' . $path . '";challenge="' . $lock['nonce'] . '"'];
+    }
+
+    /**
+     * The answer to the POST a browser sends by itself to the path of sessionLockHeaders, first to register its key and then
+     * every few minutes to renew its cookie. $userId and $sessionLockId come from your own session; the request is read from $_SERVER. Send
+     * status, headers and body as they are. When verified is true the browser has its key: note it in your session, and from then on take no
+     * other request of that session without checkSessionLockCookie. When Signet can't be reached it answers 503 after a few seconds, which
+     * the browser takes as "later".
+     *
+     * @return array{status:int,headers:array<string,string>,body:string,verified:bool}
+     */
+    public function sessionLockRoute(?string $userId, ?string $sessionLockId): array
+    {
+        $header = static fn(string $name): string => is_string($_SERVER[$name] ?? null) ? $_SERVER[$name] : '';
+        [$proof, $asked] = [$header('HTTP_SECURE_SESSION_RESPONSE'), str_replace('"', '', $header('HTTP_SEC_SECURE_SESSION_ID'))];
+        $answer = static fn(int $status, array $headers = [], array $body = []): array => ['status' => $status,
+            'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'] + $headers, 'body' => json_encode((object)$body, JSON_UNESCAPED_SLASHES), 'verified' => $status === 200];
+        if ((string)$userId === '' || (string)$sessionLockId === '' || ($asked !== '' && $asked !== $sessionLockId)) {
+            return $answer(401);   // not signed in any more, or signed in again
+        }
+        if ($proof === '' && $asked === '') {
+            return $answer(400);
+        }
+        $quick = $this->quick();
+        try {
+            if ($proof !== '') {
+                $check = $quick->verifySessionProof($userId, $sessionLockId, $proof);
+                if ($check['verified'] && $check['binding'] === 'hardware_key') {
+                    return $answer(200, ['Set-Cookie' => self::LOCK_COOKIE . '=' . $this->lockValue($sessionLockId) . '; ' . self::LOCK_ATTRIBUTES . '; Max-Age=' . self::LOCK_SECONDS],
+                        ['session_identifier' => $sessionLockId, 'scope' => ['include_site' => false], 'credentials' => [['type' => 'cookie', 'name' => self::LOCK_COOKIE, 'attributes' => self::LOCK_ATTRIBUTES]]]);
+                }
+                if ($check['reason'] === 'lock_ended') {
+                    return $answer(401);
+                }
+                if ($asked === '' || strpos($check['reason'], 'nonce_') !== 0) {
+                    return $answer(400);
+                }
+            }
+            return $answer(403, ['Secure-Session-Challenge' => '"' . $quick->sessionLockNonce($userId, $sessionLockId)['nonce'] . '";id="' . $sessionLockId . '"']);
+        } catch (SignetException $e) {
+            if ($e->status === 404) {
+                return $answer(401);
+            }
+            error_log("Signet: a browser's session key could not be checked (" . $e->errorCode . '): ' . $e->getMessage());
+            return $answer(503);
+        }
+    }
+
+    /**
+     * Does this request carry the cookie that only the browser of this lock can renew? It is read from $_COOKIE, and nothing is
+     * asked of Signet. False: the person signs in again. The cookie lasts ten minutes, so a copy of it does too.
+     */
+    public function checkSessionLockCookie(?string $sessionLockId): bool
+    {
+        $sent = $_COOKIE[self::LOCK_COOKIE] ?? null;
+        if ((string)$sessionLockId === '' || !is_string($sent) || !preg_match('/^(\d{10})\.([\w-]+)\.[0-9a-f]{64}$/D', $sent, $m) || (int)$m[1] + 60 < time()) {
+            return false;
+        }
+        return hash_equals($this->lockValue($sessionLockId, $m[1], $m[2]), $sent);
+    }
+
+    /** The cookie's value: when it ends, a random part so that no two are the same, and their HMAC with your secret key. */
+    private function lockValue(string $sessionLockId, ?string $expires = null, ?string $salt = null): string
+    {
+        [$expires, $salt] = [$expires ?? (string)(time() + self::LOCK_SECONDS), $salt ?? bin2hex(random_bytes(6))];
+        return $expires . '.' . $salt . '.' . hash_hmac('sha256', "signet-session-cookie:v1\n$sessionLockId\n$expires\n$salt", $this->secretKey);
+    }
+
     // Where offered.
 
     /** Where offered: what is kept for an account: its factors and its last checks. */
@@ -1420,6 +1671,16 @@ final class Client
     public function cancelWorkflowRun(string $workflowId, string $runId): array
     {
         return $this->send('POST', self::idPath(self::workflowPath($workflowId) . '/runs', $runId) . '/cancel', []);
+    }
+
+    /**
+     * Tell a run that waits at the "Wait for your shop" step that something happened. $event: the name in the step's settings, such as
+     * payment_received. $decision: allow (when left out) or deny, which fails the step.
+     */
+    public function sendWorkflowEvent(string $workflowId, string $runId, string $event, ?string $decision = null): array
+    {
+        self::required($event, 'event');
+        return $this->send('POST', self::idPath(self::workflowPath($workflowId) . '/runs', $runId) . '/events', self::given(['event' => $event, 'decision' => $decision]));
     }
 
     // Where offered.
