@@ -24,6 +24,22 @@ retried twice by default, and every POST carries an idempotency key. Guides and 
 
 Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; `undoSplit($sessionId)` takes it back.
 
+## New in 2.5.0
+
+| | Starts with |
+|---|---|
+| [Signed PDFs](https://signetsentry.com/guide/signed-pdfs): sign a PDF with a digital certificate, and check if one was changed | `signPdf($file, $name, $signers)` |
+| [Negative news](https://signetsentry.com/guide/verify#news): news articles that accuse a person or a company of something | `searchNews($name, ['country' => ...])` |
+| [US company search](https://signetsentry.com/guide/company-report#search): is this business in the official lists? | `searchUsCompanies(['name' => ..., 'state' => ...])` |
+| [Company report](https://signetsentry.com/guide/company-report): what public records say about a US company | `companyReport(['name' => ..., 'state' => ...])` |
+| [Business Verification](https://signetsentry.com/guide/customers#verify-business): a business against registries and watchlists | `verifyBusiness(['name' => ..., 'state' => ...])` |
+| [Bank statements](https://signetsentry.com/guide/bank-verification#statements): read and check the file a customer downloaded from their bank | `checkBankStatement(['file' => ...])` |
+| [Find by photo](https://signetsentry.com/guide/verify#face-search): a person's past ID checks in your account | `findVerificationsByFace($reason, $image)` |
+| [Leaked passwords](https://signetsentry.com/guide/trusted-devices#leaked-passwords): your server sends 5 characters of the password's hash, never the password | `checkPassword($password)` |
+
+`searchCompanies`, `company` and `matchCompany` find a company in a registry and link a customer to it. `logDateProof($day)` proves by when a day
+of the decision log existed.
+
 ## New in 2.4.0
 
 [IP address checks](https://signetsentry.com/guide/network#ip-check): `checkIp($ip)` answers what is known about an address without a visit from it,

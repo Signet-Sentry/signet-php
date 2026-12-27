@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.4.0';
+    public const VERSION = '2.5.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -160,7 +160,7 @@ final class Client
 
     /**
      * Ask for a verdict on a session (POST /v1/sessions/{sessionId}) and keep the answer, which session() then reads. $options: event, ip,
-     * user_agent, user_id, email, amount, currency, profile, payment_hash, transaction_id, receipt_id. Pass the end user's ip and
+     * user_agent, user_id, email, amount, currency, profile, payment_hash, transaction_id, receipt_id, fields (facts of your own), shipping_address (line1, city, region, postal_code, country). Pass the end user's ip and
      * user_agent as your server saw them. With email and no user_id, the answer's user_id is the one derived from it.
      * Returns ['decision' => 'allow'|'review'|'deny', 'risk_score' => ..., ...].
      */
@@ -191,7 +191,11 @@ final class Client
         unset($details['session_id'], $details['fallback']);
         $quick = $this->quick();
         try {
-            $answer = ['checked' => true] + $quick->assess($sessionId, $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]) + $answer;
+            $assessed = $quick->assess($sessionId, $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]);
+            if (!is_string($assessed['decision'] ?? null)) {
+                throw new SignetException(200, 'invalid_response', 'Signet: the answer had no decision');
+            }
+            $answer = ['checked' => true] + $assessed + $answer;
             if ($answer['decision'] === 'review' && $this->verifyWorkflow !== null && $this->verifyWorkflow !== '') {
                 if ($quick->checkStepUp($text($_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null), $sessionId)) {
                     $answer = ['decision' => 'allow', 'verified' => true] + $answer;
@@ -297,7 +301,7 @@ final class Client
 
     /**
      * Signet Promo Guard: has this person already used this promotion? Options: code (what the person typed), session_id, user_id, email, payment_hash, limit,
-     * redeem (true records the use), value. Returns ['eligible' => ..., 'decision' => 'allow'|'review'|'deny', ...].
+     * redeem (true records the use), value, phone, country, referrer_id, shipping_address. Returns ['eligible' => ..., 'decision' => 'allow'|'review'|'deny', ...].
      */
     public function checkPromo(string $campaign, array $options = []): array
     {
@@ -360,6 +364,53 @@ final class Client
     }
 
     /**
+     * Sign a PDF with Signet's digital certificate, so that any later change shows. $file: its bytes (file_get_contents), up to 10 MB. $name: what
+     * the document is called. $signers: 1 to 10 arrays with name, and optionally email, sent_at, viewed_at, signed_at (ISO 8601), ip_address,
+     * device, reason, consent_text and consent_version. Options: user_id, certificate_page (default true: adds a page that says who signed, when and
+     * how). The answer's file is the signed PDF in base64: save base64_decode($answer['file']), because Signet does not keep it.
+     */
+    public function signPdf(string $file, string $name, array $signers, array $options = []): array
+    {
+        self::required($file, 'file');
+        self::required($name, 'name');
+        if ($signers === []) {
+            throw new \InvalidArgumentException('Signet: signers must be a non-empty list');
+        }
+        return $this->send('POST', '/v1/signed-pdfs', ['file' => base64_encode($file), 'name' => $name, 'signers' => array_values($signers)] + self::given($options));
+    }
+
+    /** Signed PDFs, newest first, without the files. Filters: user_id, run_id, limit, starting_after. */
+    public function listSignedPdfs(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/signed-pdfs' . self::query($filters), null);
+    }
+
+    /** What is kept about a signed PDF, with its proof of date once there is one. */
+    public function getSignedPdf(string $signedPdfId): array
+    {
+        return $this->send('GET', self::idPath('/v1/signed-pdfs', $signedPdfId), null);
+    }
+
+    /** Take a signed PDF back: whoever checks it with Signet is told so. It cannot be undone. */
+    public function cancelSignedPdf(string $signedPdfId): array
+    {
+        return $this->send('POST', self::idPath('/v1/signed-pdfs', $signedPdfId) . '/cancel', []);
+    }
+
+    /** Erase the names and details kept with a signed PDF. The PDF itself still checks as genuine. */
+    public function eraseSignedPdf(string $signedPdfId): array
+    {
+        return $this->send('DELETE', self::idPath('/v1/signed-pdfs', $signedPdfId), null);
+    }
+
+    /** Is this PDF as Signet signed it? $file: its bytes, up to 10 MB. status: genuine, changed, canceled, other_signer or not_signed. */
+    public function checkPdf(string $file): array
+    {
+        self::required($file, 'file');
+        return $this->send('POST', '/v1/checks/pdf', ['file' => base64_encode($file)]);
+    }
+
+    /**
      * Signet ID Verification: make a link and send the customer to url. Options: assurance_level or checks, reference, return_url, session_id,
      * document_type, min_age, expected, scenario (test keys), and any other field the API reference lists. With customer_id (a Signet
      * Customers id or your reference) the verification is the customer's: what it reads is checked against their record, and with no
@@ -398,7 +449,7 @@ final class Client
     }
 
     /**
-     * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories. A match is
+     * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories, nationality. A match is
      * a lead for a person to check. To screen a Signet Customers customer and keep the result as their evidence, pass null for the name and
      * customer_id in $options.
      */
@@ -410,6 +461,44 @@ final class Client
         }
         self::required($name, 'name');
         return $this->send('POST', '/v1/screenings', ['name' => $name] + self::given($options));
+    }
+
+    /**
+     * Search the news for accusations against a person or company. Options: type ('individual' or 'business'), date_of_birth ('yyyy-mm-dd' or a
+     * year), country, region, topics, from ('yyyy-mm-dd'), limit. An article may be about somebody else of the same name, so a person should
+     * read it. To search for a Signet Customers customer, pass null for the name and customer_id in $options.
+     */
+    public function searchNews(?string $name, array $options = []): array
+    {
+        if ($name === null) {
+            self::required((string) ($options['customer_id'] ?? ''), 'customer_id');
+            return $this->send('POST', '/v1/news-searches', self::given($options));
+        }
+        self::required($name, 'name');
+        return $this->send('POST', '/v1/news-searches', ['name' => $name] + self::given($options));
+    }
+
+    /**
+     * Find a US company in the official lists Signet holds. Input: name, officer (first and last name), ein, or registration_number with its
+     * state; state and active_only narrow the answer, limit is 1 to 100 (25 when left out). Returns data, has_more, searched, not_searched,
+     * coverage and test. Not every state's register is held: coverage says which were searched, and finding nothing does not mean that a
+     * company does not exist. Not a consumer report: do not use it to decide on a person's credit, insurance, job or housing.
+     */
+    public function searchUsCompanies(array $input): array
+    {
+        return $this->send('POST', '/v1/us-companies/search', self::given($input));
+    }
+
+    /** One company searchUsCompanies found, by its id, with its officers' names compared with sanctions and export lists. A match is a lead for a person to check. */
+    public function usCompany(string $companyId): array
+    {
+        return $this->send('GET', self::idPath('/v1/us-companies', $companyId), null);
+    }
+
+    /** Which states' registers and which lists searchUsCompanies covers: states and sources. */
+    public function usCompanyCoverage(): array
+    {
+        return $this->send('GET', '/v1/us-companies/coverage', null);
     }
 
     /** Signet Phone Risk. Options: country (when the number has no +code), session_id, user_id. */
@@ -433,6 +522,60 @@ final class Client
             throw new \InvalidArgumentException('Signet: ips must be a non-empty list');
         }
         return $this->send('POST', '/v1/checks/ip', ['items' => array_map(static fn($ip) => ['ip' => $ip], array_values($ips))]);
+    }
+
+    /**
+     * Whether a new password is in a list of leaked ones: ['leaked', 'available', 'test']. Only the first 5 characters of its SHA-1 hash
+     * leave your server. 'available' is false when the list does not answer: let the password through then. Free.
+     */
+    public function checkPassword(string $password): array
+    {
+        self::required($password, 'password');
+        $hash = strtoupper(sha1($password));
+        $r = $this->send('POST', '/v1/checks/password', ['hash_prefix' => substr($hash, 0, 5)]);
+        return ['leaked' => in_array(substr($hash, 5), $r['hash_suffixes'] ?? [], true), 'available' => ($r['available'] ?? false) === true, 'test' => ($r['test'] ?? false) === true];
+    }
+
+    /** Find a company by name in public registries. Options: state, sources ('sec', 'gleif', 'irs', 'companies_house'). */
+    public function searchCompanies(string $name, array $options = []): array
+    {
+        self::required($name, 'name');
+        return $this->send('POST', '/v1/companies/search', ['name' => $name] + self::given($options));
+    }
+
+    /** One company's record in a registry. $source: 'sec', 'gleif', 'irs' or 'companies_house'; $companyId: its number there. */
+    public function company(string $source, string $companyId): array
+    {
+        return $this->send('GET', self::idPath(self::idPath('/v1/companies', $source), $companyId), null);
+    }
+
+    /** Check a business against public registries and watchlists. Fields: name, country, state, city, cik, lei, company_number, ein, vat_number, categories. */
+    public function verifyBusiness(array $fields): array
+    {
+        if (self::given($fields) === []) {
+            throw new \InvalidArgumentException('Signet: name or a registry number is required');
+        }
+        return $this->send('POST', '/v1/businesses/verify', self::given($fields));
+    }
+
+    /** What public records say about one US company. Fields: name, state, city, postal_code, registration_number. */
+    public function companyReport(array $fields): array
+    {
+        return $this->send('POST', '/v1/company-reports', self::companyFields($fields));
+    }
+
+    /** The same report as a PDF, as its bytes. */
+    public function companyReportPdf(array $fields): string
+    {
+        return $this->sendRaw('/v1/company-reports?format=pdf', 'application/pdf', 'POST', self::companyFields($fields));
+    }
+
+    private static function companyFields(array $fields): array
+    {
+        if (empty($fields['name']) && empty($fields['registration_number'])) {
+            throw new \InvalidArgumentException('Signet: name or registration_number is required');
+        }
+        return self::given($fields);
     }
 
     /** Signet Link Risk: is this link safe to show or follow? Options: session_id. */
@@ -498,6 +641,15 @@ final class Client
     }
 
     /**
+     * Read and check the statement a customer downloaded from their bank. Fields: file (base64_encode of the PDF, OFX or QFX file); account_holder_name,
+     * verification_id, account_number, user_id, newer_than_days. Nothing of it is kept: use the answer you get.
+     */
+    public function checkBankStatement(array $statement): array
+    {
+        return $this->send('POST', '/v1/bank/statements', self::given($statement));
+    }
+
+    /**
      * Signet Customers: create a customer. Fields: type ('individual' or 'business'), reference (your id), and the profile fields (first_name,
      * last_name, date_of_birth, email, phone, country, address, ...). The answer is the whole customer.
      */
@@ -534,6 +686,15 @@ final class Client
     public function setCustomerStatus(string $customerId, string $status, ?string $reason = null): array
     {
         return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/status', self::given(['status' => $status, 'reason' => $reason]));
+    }
+
+    /** Link a business customer to its registry record. Fields: cik, lei, ein or company_number; an empty string removes it. */
+    public function matchCompany(string $customerId, array $fields): array
+    {
+        if (self::given($fields) === []) {
+            throw new \InvalidArgumentException('Signet: cik, lei, ein or company_number is required');
+        }
+        return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/company-match', self::given($fields));
     }
 
     /** The customer's audit trail, newest first. Filters: limit. */
@@ -1125,6 +1286,12 @@ final class Client
         return $this->send('GET', '/v1/log/keys', null);
     }
 
+    /** Proof that a day's checkpoint existed by a date: an OpenTimestamps file (base64) you can check without us. $day: yyyymmdd. */
+    public function logDateProof(string $day): array
+    {
+        return $this->send('GET', self::idPath('/v1/log/checkpoints', $day) . '/date-proof', null);
+    }
+
     /**
      * Test keys: the sandbox scenarios you can ask for. $product: 'customer' (the sandbox customers a test key can read, and what a test upsert can ask for),
      * 'transaction' (send customer test_<id>), 'photo_proof' or 'verification' (the outcomes a test photo proof or verification can simulate).
@@ -1209,6 +1376,22 @@ final class Client
     public function recheckVerification(string $verificationId, array $options = []): array
     {
         return $this->send('POST', self::idPath('/v1/verifications', $verificationId) . '/recheck', self::given($options));
+    }
+
+    /**
+     * Find a person's past verifications, in your own account only. Turn on face_search in your ID Verification settings first; only people who
+     * agreed to it are searched. Give $image (the bytes of a JPEG, PNG or WebP with one clear face) or $verificationId, and $reason, which your
+     * audit log keeps. A match is a lead for a person to check, never a decision.
+     */
+    public function findVerificationsByFace(string $reason, ?string $image = null, ?string $verificationId = null): array
+    {
+        if (trim($reason) === '') {
+            throw new \InvalidArgumentException('Signet: reason is required');
+        }
+        if (($image ?? '') === '' xor ($verificationId ?? '') !== '') {
+            throw new \InvalidArgumentException('Signet: give an image or a verification id, one of them');
+        }
+        return $this->send('POST', '/v1/verifications/face-searches', ($image ?? '') !== '' ? ['image' => base64_encode($image), 'reason' => $reason] : ['verification_id' => $verificationId, 'reason' => $reason]);
     }
 
     /** Ask the person again for some steps of a decided verification ($steps: 'document', 'selfie' or both). The answer is a new verification with its url. */
@@ -1792,15 +1975,19 @@ final class Client
         return $this->call($method, $path, $body, null);
     }
 
-    /** A GET whose answer is not JSON (a picture, a CSV file): the bytes of the answer, as they came. Errors are the same as for any call. */
-    private function sendRaw(string $path, string $accept): string
+    /** A call whose answer is not JSON (a picture, a CSV file, a PDF): the bytes of the answer, as they came. Errors are the same as for any call. */
+    private function sendRaw(string $path, string $accept, string $method = 'GET', ?array $body = null): string
     {
-        return $this->call('GET', $path, null, $accept);
+        return $this->call($method, $path, $body, $accept);
     }
 
     /** @return array|string the decoded JSON answer, or the answer's bytes when $accept names another type */
     private function call(string $method, string $path, ?array $body, ?string $accept)
     {
+        // Such an id turns the delete of one item into the delete of all.
+        if (preg_match('#/\.{0,2}(/|$)#D', explode('?', $path)[0]) === 1) {
+            throw new \InvalidArgumentException('Signet: an id in the path is empty, "." or ".."');
+        }
         $key = $method === 'POST' ? ($this->idempotencyKey ?? self::newKey()) : null;
         $until = microtime(true) + $this->all;
         for ($attempt = 0; ; $attempt++) {
@@ -1858,8 +2045,9 @@ final class Client
         if ($requestId !== null) {
             $headers[] = 'X-Request-Id: ' . $requestId;
         }
-        // An empty body, and an empty value of a field that holds an object, has to be {}, not [].
-        $payload = $body === null ? null : json_encode($body === [] ? new \stdClass() : self::objects($body), JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        // An empty body, and an empty value of a field that holds an object, has to be {}, not []. The visitor writes the User-Agent, and may
+        // write bytes that are not UTF-8: they are replaced.
+        $payload = $body === null ? null : json_encode($body === [] ? new \stdClass() : self::objects($body), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
         $answer = $this->transport
             ? ($this->transport)($method, $this->baseUrl . $path, $headers, $payload)
             : $this->http($method, $this->baseUrl . $path, $headers, $payload, $timeout);
@@ -2045,6 +2233,7 @@ final class Client
         }
         $ctx = stream_context_create(['http' => [
             'method' => $method, 'header' => implode("\r\n", $headers), 'content' => $body ?? '', 'timeout' => $timeout, 'ignore_errors' => true,
+            'follow_location' => 0,   // a redirect would take the secret key along
         ]]);
         $text = @file_get_contents($url, false, $ctx);
         if ($text === false) {
