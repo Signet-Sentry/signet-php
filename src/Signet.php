@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.5.0';
+    public const VERSION = '2.6.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -160,7 +160,7 @@ final class Client
 
     /**
      * Ask for a verdict on a session (POST /v1/sessions/{sessionId}) and keep the answer, which session() then reads. $options: event, ip,
-     * user_agent, user_id, email, amount, currency, profile, payment_hash, transaction_id, receipt_id, fields (facts of your own), shipping_address (line1, city, region, postal_code, country). Pass the end user's ip and
+     * user_agent, user_id, email, amount, currency, profile, payment_hash, transaction_id, receipt_id, charge_id, product_description, fields (facts of your own), shipping_address (line1, city, region, postal_code, country). Pass the end user's ip and
      * user_agent as your server saw them. With email and no user_id, the answer's user_id is the one derived from it.
      * Returns ['decision' => 'allow'|'review'|'deny', 'risk_score' => ..., ...].
      */
@@ -177,8 +177,10 @@ final class Client
      * The whole server step in one call, for the request this script answers. The session ID (Signet.send's header, else the form's
      * signet_session_id), the IP and the User-Agent are read from PHP's $_SERVER and $_POST. $details: what assess() takes; a session_id,
      * ip or user_agent there is used instead (a session ID in a JSON body, the visitor's address behind a CDN). It never throws and waits
-     * about 5 seconds at most for an answer. Returns the assessment with 'checked' => true. With no session ID or no answer, 'decision' is
-     * 'allow', or the 'fallback' in $details, 'checked' is false, 'error' says why, and PHP's error log gets a line.
+     * about 5 seconds at most for an answer. Returns the assessment with 'checked' => true. A request with no session ID, or one Signet does
+     * not know, is asked about too (checkRequest), and 'error' then says what was wrong with the session. With no answer, 'checked' is false
+     * and 'error' says why. The 'fallback' in $details ('allow' when there is none) is the decision when there is no answer, and the least one
+     * for a request without a session. PHP's error log gets a line in both cases.
      * With $verifyWorkflow set, a review has 'step_up': answer the request with it (status 403, as JSON) and Signet.send in the browser
      * asks the customer to verify, then sends the request again. That one is answered 'allow' with 'verified' => true. A review whose
      * 'step_up' is null is one nobody could verify.
@@ -190,12 +192,27 @@ final class Client
         $answer = ['decision' => $details['fallback'] ?? 'allow', 'checked' => false, 'error' => null, 'verified' => false, 'step_up' => null];
         unset($details['session_id'], $details['fallback']);
         $quick = $this->quick();
+        $until = microtime(true) + $quick->all;
+        $known = $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null];
         try {
-            $assessed = $quick->assess($sessionId, $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null]);
-            if (!is_string($assessed['decision'] ?? null)) {
-                throw new SignetException(200, 'invalid_response', 'Signet: the answer had no decision');
+            $missing = $sessionId === '' ? 'no_session' : null;
+            if ($missing === null) {
+                try {
+                    $answer = ['checked' => true] + self::decided($quick->assess($sessionId, $known)) + $answer;
+                } catch (SignetException $e) {
+                    if (!in_array($e->errorCode, ['session_not_found', 'session_expired'], true)) {
+                        throw $e;
+                    }
+                    $missing = $e->errorCode;
+                }
             }
-            $answer = ['checked' => true] + $assessed + $answer;
+            if ($missing !== null) {
+                $quick->all = $until - microtime(true);
+                $said = self::decided($quick->checkRequest($known));
+                error_log('Signet: ' . ($said['message'] ?? '') . ' (' . $missing . ')');
+                $least = max(array_search($said['decision'], self::DECISIONS, true), (int) array_search($answer['decision'], self::DECISIONS, true));
+                return ['decision' => self::DECISIONS[$least], 'checked' => true, 'error' => $missing] + $said + $answer;
+            }
             if ($answer['decision'] === 'review' && $this->verifyWorkflow !== null && $this->verifyWorkflow !== '') {
                 if ($quick->checkStepUp($text($_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null), $sessionId)) {
                     $answer = ['decision' => 'allow', 'verified' => true] + $answer;
@@ -207,6 +224,17 @@ final class Client
             $answer['error'] = $sessionId === '' ? 'no_session' : ($e instanceof SignetException ? $e->errorCode : 'error');
             error_log('Signet: ' . ($answer['checked'] ? 'the customer could not be asked to verify' : 'not checked, so the decision is "' . $answer['decision'] . '"')
                 . ' (' . $answer['error'] . '): ' . $e->getMessage());
+        }
+        return $answer;
+    }
+
+    private const DECISIONS = ['allow', 'review', 'deny'];
+
+    /** The answer, when there is a decision in it. */
+    private static function decided(array $answer): array
+    {
+        if (!in_array($answer['decision'] ?? null, self::DECISIONS, true)) {
+            throw new SignetException(200, 'invalid_response', 'Signet: the answer had no decision');
         }
         return $answer;
     }
@@ -319,7 +347,7 @@ final class Client
 
     /**
      * Signet Recovery: give a customer who was denied or sent to review a second chance. Send them to url when eligible is true.
-     * Options: user_id, amount, currency, return_url, steps, reference, expected (last_name and first_name or date_of_birth).
+     * Options: user_id, amount, currency, return_url, steps, reference, metadata, expected (last_name and first_name or date_of_birth).
      */
     public function createRecovery(string $sessionId, array $options = []): array
     {
@@ -337,7 +365,7 @@ final class Client
 
     /**
      * In-store pickup: tell your shop who will collect an order. Staff look $orderId up on their phone; $name is the first and last name of who
-     * collects it. Options: user_id, minimum_age (13 to 99). Sending the same order again changes it.
+     * collects it. Options: user_id, minimum_age (13 to 99), metadata. Sending the same order again changes it.
      */
     public function createPickup(string $orderId, string $name, array $options = []): array
     {
@@ -366,8 +394,9 @@ final class Client
     /**
      * Sign a PDF with Signet's digital certificate, so that any later change shows. $file: its bytes (file_get_contents), up to 10 MB. $name: what
      * the document is called. $signers: 1 to 10 arrays with name, and optionally email, sent_at, viewed_at, signed_at (ISO 8601), ip_address,
-     * device, reason, consent_text and consent_version. Options: user_id, certificate_page (default true: adds a page that says who signed, when and
-     * how). The answer's file is the signed PDF in base64: save base64_decode($answer['file']), because Signet does not keep it.
+     * device, reason, consent_text and consent_version. Options: user_id, metadata. A page that says who signed, when and how is always added
+     * (certificate_page is not read any more). The answer's file is the signed PDF in base64: save base64_decode($answer['file']), because Signet
+     * does not keep it.
      */
     public function signPdf(string $file, string $name, array $signers, array $options = []): array
     {
@@ -377,6 +406,28 @@ final class Client
             throw new \InvalidArgumentException('Signet: signers must be a non-empty list');
         }
         return $this->send('POST', '/v1/signed-pdfs', ['file' => base64_encode($file), 'name' => $name, 'signers' => array_values($signers)] + self::given($options));
+    }
+
+    /**
+     * Your own notes on any check that is kept: an ID check, a workflow run, a photo proof, a signed PDF, a recovery, a bank link or a transaction.
+     * $metadata: up to 20 names with a text of up to 200 characters each. They take the place of what was there, and [] removes them.
+     */
+    public function setMetadata(string $checkId, array $metadata): array
+    {
+        return $this->send('PUT', self::idPath('/v1/metadata', $checkId), ['metadata' => $metadata]);
+    }
+
+    /** Your notes on a check. */
+    public function metadata(string $checkId): array
+    {
+        return $this->send('GET', self::idPath('/v1/metadata', $checkId), null);
+    }
+
+    /** The checks with a note, of every kind, newest first. $key: its name. Filters: value (its whole text), type (one kind, such as run), limit, starting_after. */
+    public function findByMetadata(string $key, array $filters = []): array
+    {
+        self::required($key, 'key');
+        return $this->send('GET', '/v1/metadata' . self::query(['key' => $key] + $filters), null);
     }
 
     /** Signed PDFs, newest first, without the files. Filters: user_id, run_id, limit, starting_after. */
@@ -449,14 +500,16 @@ final class Client
     }
 
     /**
-     * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories, nationality. A match is
+     * Screen a name against the sanctions lists. Options: date_of_birth ('yyyy-mm-dd' or a year), include_entities, categories, nationality, id_number (a
+     * passport, tax, company or ship number, or a crypto address), id_number_country and include_pdf
+     * (the answer has pdf too: the same as a PDF, in base64). With an id_number the name may be null. A match is
      * a lead for a person to check. To screen a Signet Customers customer and keep the result as their evidence, pass null for the name and
      * customer_id in $options.
      */
     public function screenName(?string $name, array $options = []): array
     {
         if ($name === null) {
-            self::required((string) ($options['customer_id'] ?? ''), 'customer_id');
+            self::required((string) ($options['id_number'] ?? $options['customer_id'] ?? ''), 'customer_id');
             return $this->send('POST', '/v1/screenings', self::given($options));
         }
         self::required($name, 'name');
@@ -465,7 +518,7 @@ final class Client
 
     /**
      * Search the news for accusations against a person or company. Options: type ('individual' or 'business'), date_of_birth ('yyyy-mm-dd' or a
-     * year), country, region, topics, from ('yyyy-mm-dd'), limit. An article may be about somebody else of the same name, so a person should
+     * year), country, region, topics, from ('yyyy-mm-dd'), limit, include_pdf. An article may be about somebody else of the same name, so a person should
      * read it. To search for a Signet Customers customer, pass null for the name and customer_id in $options.
      */
     public function searchNews(?string $name, array $options = []): array
@@ -495,6 +548,15 @@ final class Client
         return $this->send('GET', self::idPath('/v1/us-companies', $companyId), null);
     }
 
+    /**
+     * Keep a company searchUsCompanies found as a business customer, with the people its list names as linked customers. Options: reference (your
+     * own id; without one it is the company's id, and keeping it again only reads its record anew), officers (false leaves the people out).
+     */
+    public function keepUsCompany(string $companyId, array $options = []): array
+    {
+        return $this->send('POST', self::idPath('/v1/us-companies', $companyId) . '/keep', self::given($options));
+    }
+
     /** Which states' registers and which lists searchUsCompanies covers: states and sources. */
     public function usCompanyCoverage(): array
     {
@@ -506,6 +568,20 @@ final class Client
     {
         self::required($phone, 'phone');
         return $this->send('POST', '/v1/checks/phone', ['phone' => $phone] + self::given($options));
+    }
+
+    /**
+     * Check a request that brought no session, by what your server knows of it: event, user_id or email, ip, user_agent, amount, payment_hash
+     * and profile. Where your requests of this kind normally have a session, the answer is review at least. Returns decision, risk_score,
+     * reason_codes, session_expected, message (for your log) and more. check() does this by itself. Uses one assessment.
+     */
+    public function checkRequest(array $input = []): array
+    {
+        $body = self::given($input);
+        if (!isset($body['profile']) && $this->profile !== null) {
+            $body['profile'] = $this->profile;
+        }
+        return $this->send('POST', '/v1/checks/request', $body);
     }
 
     /** What is known about an IP address, without a visit from it: decision, vpn, proxy, tor, ip_info and what it did on your account. */
@@ -549,7 +625,7 @@ final class Client
         return $this->send('GET', self::idPath(self::idPath('/v1/companies', $source), $companyId), null);
     }
 
-    /** Check a business against public registries and watchlists. Fields: name, country, state, city, cik, lei, company_number, ein, vat_number, categories. */
+    /** Check a business against public registries and watchlists. Fields: name, country, state, city, cik, lei, registration_number, person, company_number, ein, vat_number, categories, include_pdf. */
     public function verifyBusiness(array $fields): array
     {
         if (self::given($fields) === []) {
@@ -601,7 +677,7 @@ final class Client
         return $this->send('POST', '/v1/links/report', ['url' => $url] + self::given($options));
     }
 
-    /** Signet Bank Verification: check an account before you pay into it. routing_number and account_number, or iban (and bic); account_holder_name, session_id, user_id, verification_id. */
+    /** Signet Bank Verification: check an account before you pay into it. routing_number and account_number, or iban (and bic); account_holder_name, session_id, user_id, verification_id, include_pdf. */
     public function checkBank(array $account): array
     {
         return $this->send('POST', '/v1/checks/bank', self::given($account));
@@ -641,8 +717,9 @@ final class Client
     }
 
     /**
-     * Read and check the statement a customer downloaded from their bank. Fields: file (base64_encode of the PDF, OFX or QFX file); account_holder_name,
-     * verification_id, account_number, user_id, newer_than_days. Nothing of it is kept: use the answer you get.
+     * Read and check the statement a customer downloaded from their bank. Fields: file (base64_encode of the PDF, photo, OFX or QFX file)
+     * or files (up to 12 of them, such as the last three months); account_holder_name,
+     * verification_id, account_number, link_id, user_id, newer_than_days, include_pdf. Nothing of it is kept: use the answer you get.
      */
     public function checkBankStatement(array $statement): array
     {
@@ -688,11 +765,11 @@ final class Client
         return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/status', self::given(['status' => $status, 'reason' => $reason]));
     }
 
-    /** Link a business customer to its registry record. Fields: cik, lei, ein or company_number; an empty string removes it. */
+    /** Link a business customer to its registry record. Fields: cik, lei, ein, company_number or us_company_id (a company in a state's register that searchUsCompanies found); an empty string removes it. */
     public function matchCompany(string $customerId, array $fields): array
     {
         if (self::given($fields) === []) {
-            throw new \InvalidArgumentException('Signet: cik, lei, ein or company_number is required');
+            throw new \InvalidArgumentException('Signet: cik, lei, ein, company_number or us_company_id is required');
         }
         return $this->send('POST', self::idPath('/v1/customers', $customerId) . '/company-match', self::given($fields));
     }
@@ -902,7 +979,7 @@ final class Client
 
     /**
      * Signet Workflows: start a session of a published workflow and send the customer to url. Options: reference, user_id, session_id,
-     * email, phone, name, url, campaign, amount, currency, description (what the customer confirms), locale, return_url, payee, new_payee,
+     * email, phone, name, date_of_birth, url, campaign, amount, currency, description (what the customer confirms), locale, return_url, payee, new_payee,
      * and draft (true, with a test key: run the unpublished draft instead).
      */
     public function startWorkflow(string $workflowId, array $options = []): array
@@ -1111,13 +1188,48 @@ final class Client
     }
 
     /**
+     * Record a dispute, or what is new about one: what your payment processor sent you, as it is (a Stripe charge.dispute.* event, a PayPal
+     * CUSTOMER.DISPUTE.* webhook, a Shopify dispute), or your own fields: transaction_id or charge_id, processor_id, amount, currency, reason,
+     * network, status, opened_at, due_at, sent_at. $transactionId names the order when the processor's IDs do not.
+     */
+    public function recordDispute(array $dispute, ?string $transactionId = null): array
+    {
+        return $this->send('POST', '/v1/disputes' . self::query(['transaction_id' => $transactionId]), $dispute);
+    }
+
+    /** Your disputes, newest first. Filters: status (needs_response, under_review, won, lost, closed), transaction_id, limit, starting_after. */
+    public function disputes(array $filters = []): array
+    {
+        return $this->send('GET', '/v1/disputes' . self::query($filters), null);
+    }
+
+    /** One dispute: its order, amount, reason, until when to answer and how it ended. */
+    public function dispute(string $disputeId): array
+    {
+        return $this->send('GET', self::idPath('/v1/disputes', $disputeId), null);
+    }
+
+    /** What a processor's events don't say. Changes, any of: status, due_at, sent_at, transaction_id, reason, network. */
+    public function updateDispute(string $disputeId, array $changes): array
+    {
+        return $this->send('PATCH', self::idPath('/v1/disputes', $disputeId), self::given($changes));
+    }
+
+    /** How many were won and lost, by reason and by how strong the evidence was. data is empty until as many are decided as needed says. */
+    public function disputeOutcomes(): array
+    {
+        return $this->send('GET', '/v1/disputes/outcomes', null);
+    }
+
+    /**
      * Signet Dispute Evidence: the earlier undisputed payments that link a customer to a disputed one, the Visa Compelling Evidence 3.0
-     * check and a narrative for the dispute response. Pass transaction_id or session_id; optional disputed_at, reason, mark_disputed.
+     * check and a narrative for the dispute response. Pass transaction_id, session_id or dispute_id; optional disputed_at, reason, network, mark_disputed,
+     * and for the answer's stripe fields product_description, merchandise_or_services, shipping_address and email.
      */
     public function disputeEvidence(array $input): array
     {
-        if (empty($input['transaction_id']) && empty($input['session_id'])) {
-            throw new \InvalidArgumentException('Signet: transaction_id or session_id is required');
+        if (empty($input['transaction_id']) && empty($input['session_id']) && empty($input['dispute_id'])) {
+            throw new \InvalidArgumentException('Signet: transaction_id, session_id or dispute_id is required');
         }
         return $this->send('POST', '/v1/disputes/evidence', array_filter($input, static fn($v) => $v !== null));
     }
@@ -1193,8 +1305,8 @@ final class Client
     }
 
     /**
-     * Add what you learned to a session. Changes: user_id and tags (null clears either), suspect (true or false, counted as feedback).
-     * What is left out stays as it is. Returns the session as searchSessions lists it.
+     * Add what you learned to a session. Changes: user_id and tags (null clears either), suspect (true or false, counted as feedback),
+     * and for a payment charge_id (your processor's ID of the charge) and product_description. What is left out stays as it is. Returns the session as searchSessions lists it.
      */
     public function updateSession(string $sessionId, array $changes): array
     {
@@ -1294,7 +1406,8 @@ final class Client
 
     /**
      * Test keys: the sandbox scenarios you can ask for. $product: 'customer' (the sandbox customers a test key can read, and what a test upsert can ask for),
-     * 'transaction' (send customer test_<id>), 'photo_proof' or 'verification' (the outcomes a test photo proof or verification can simulate).
+     * 'transaction' (send customer test_<id>), 'photo_proof' or 'verification' (the outcomes a test photo proof or verification can simulate),
+     * 'cast' (the people and companies every check knows, with what each answers).
      */
     public function scenarios(string $product): array
     {
@@ -1369,6 +1482,12 @@ final class Client
         return $this->sendRaw(self::idPath('/v1/bank/links', $linkId) . '/record', 'application/pdf');
     }
 
+    /** A transaction's check record: a PDF for your files, as its bytes. */
+    public function transactionRecord(string $transactionId): string
+    {
+        return $this->sendRaw(self::idPath('/v1/transactions', $transactionId) . '/record', 'application/pdf');
+    }
+
     /**
      * Check an approved person again later with a live selfie: the answer is a new verification with its url. Options: reason, return_url.
      * Works where it is offered, for a person who agreed to it.
@@ -1392,6 +1511,21 @@ final class Client
             throw new \InvalidArgumentException('Signet: give an image or a verification id, one of them');
         }
         return $this->send('POST', '/v1/verifications/face-searches', ($image ?? '') !== '' ? ['image' => base64_encode($image), 'reason' => $reason] : ['verification_id' => $verificationId, 'reason' => $reason]);
+    }
+
+    /**
+     * Send ID pictures your own app took, instead of opening the verification's url. $pictures: front, back and selfie (the bytes of a JPEG, PNG
+     * or WebP), together or one at a time. Ask the person in your app first and give the option consent => true; also document_type and keep. The
+     * answer says what is wrong with each picture and what is still needed, and has the verification. They are marked as not captured live, and
+     * a sent selfie ends in review at best.
+     */
+    public function sendVerificationPictures(string $verificationId, array $pictures, array $options = []): array
+    {
+        $sent = array_filter(array_intersect_key($pictures, ['front' => 1, 'back' => 1, 'selfie' => 1]), static fn($bytes) => ($bytes ?? '') !== '');
+        if ($sent === [] && empty($options['keep'])) {
+            throw new \InvalidArgumentException('Signet: give front, back or selfie');
+        }
+        return $this->send('POST', self::idPath('/v1/verifications', $verificationId) . '/pictures', array_map('base64_encode', $sent) + self::given($options));
     }
 
     /** Ask the person again for some steps of a decided verification ($steps: 'document', 'selfie' or both). The answer is a new verification with its url. */
@@ -1990,9 +2124,11 @@ final class Client
         }
         $key = $method === 'POST' ? ($this->idempotencyKey ?? self::newKey()) : null;
         $until = microtime(true) + $this->all;
+        // A scan is read page by page.
+        $most = $path === '/v1/bank/statements' ? max($this->timeout, 60.0) : $this->timeout;
         for ($attempt = 0; ; $attempt++) {
             try {
-                return $this->once($method, $path, $body, $key, $accept, min($this->timeout, max(0.05, $until - microtime(true))));
+                return $this->once($method, $path, $body, $key, $accept, min($most, max(0.05, $until - microtime(true))));
             } catch (SignetException $e) {
                 $wait = $attempt < $this->maxRetries ? self::retryWait($e, $attempt, $this->retryDelay) : null;
                 if ($wait === null || microtime(true) + $wait >= $until) {

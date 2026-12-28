@@ -15,7 +15,8 @@ if ($v['decision'] === 'deny') { http_response_code(403); exit; }
 ```
 
 `check` (new in 2.2.0) reads the session ID, IP and User-Agent from `$_SERVER` and `$_POST`, waits about 5 seconds at most and never throws.
-With no session ID or no answer, `decision` is `'allow'` or the `fallback` you pass, `checked` is `false`, `error` says why and PHP's error log
+A request without a session ID, or with one Signet does not know, is judged by what is left of it
+([No session ID?](https://signetsentry.com/guide/integration#no-session)). With no answer, `decision` is `'allow'` or the `fallback` you pass, `checked` is `false`, `error` says why and PHP's error log
 gets a line. A session ID from a JSON body goes in as `session_id`, and behind a CDN the visitor's address as `ip`. Under Octane, Swoole or
 RoadRunner pass both and `user_agent`: PHP's own variables are empty there. `assess($sessionId, [...])` asks the same and throws when there is no answer.
 
@@ -23,6 +24,20 @@ Errors are `\Signet\SignetException` with `status`, `errorCode`, `param`, `reque
 retried twice by default, and every POST carries an idempotency key. Guides and the full list of calls: https://signetsentry.com/guide.
 
 Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; `undoSplit($sessionId)` takes it back.
+
+## New in 2.6.0
+
+| | Starts with |
+|---|---|
+| [Requests without a session](https://signetsentry.com/guide/integration#no-session): a decision when a blocker or a script left the session out | `checkRequest(['event' => ..., 'ip' => ...])` |
+| [ID pictures from your own app](https://signetsentry.com/guide/verify#pictures): send them yourself instead of opening our page | `sendVerificationPictures($id, [...])` |
+| [Notes on a check](https://signetsentry.com/guide/reports#metadata): your own names and words on a check, and find checks by them | `setMetadata($checkId, ['branch' => 'north'])`, `findByMetadata($key)` |
+| [Keep a company](https://signetsentry.com/guide/company-report#keep): a company the US search found becomes a business customer | `keepUsCompany($companyId)` |
+| [Disputes](https://signetsentry.com/guide/dispute-evidence#disputes): what Stripe, PayPal or Shopify sends you in one list, and evidence in Stripe's own fields | `recordDispute($event)`, `disputes(['status' => ...])` |
+| Check records: the PDF of a transaction, and a PDF with the answer of five other checks | `transactionRecord($id)`, `'include_pdf' => true` |
+| [Bank statements](https://signetsentry.com/guide/bank-verification#statements): several months at once, and photos of a page | `checkBankStatement(['files' => [...]])` |
+
+`check` asks about a request without a session by itself now, which uses one assessment; before, it let the request pass. Screening takes an ID number, with a name or alone, and Business Verification a registration number and a person.
 
 ## New in 2.5.0
 
@@ -32,7 +47,7 @@ Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; 
 | [Negative news](https://signetsentry.com/guide/verify#news): news articles that accuse a person or a company of something | `searchNews($name, ['country' => ...])` |
 | [US company search](https://signetsentry.com/guide/company-report#search): is this business in the official lists? | `searchUsCompanies(['name' => ..., 'state' => ...])` |
 | [Company report](https://signetsentry.com/guide/company-report): what public records say about a US company | `companyReport(['name' => ..., 'state' => ...])` |
-| [Business Verification](https://signetsentry.com/guide/customers#verify-business): a business against registries and watchlists | `verifyBusiness(['name' => ..., 'state' => ...])` |
+| [Business Verification](https://signetsentry.com/guide/customers#verify-business): a business against registries and watchlists | `verifyBusiness(['name' => ..., 'country' => ..., 'state' => ...])` |
 | [Bank statements](https://signetsentry.com/guide/bank-verification#statements): read and check the file a customer downloaded from their bank | `checkBankStatement(['file' => ...])` |
 | [Find by photo](https://signetsentry.com/guide/verify#face-search): a person's past ID checks in your account | `findVerificationsByFace($reason, $image)` |
 | [Leaked passwords](https://signetsentry.com/guide/trusted-devices#leaked-passwords): your server sends 5 characters of the password's hash, never the password | `checkPassword($password)` |
