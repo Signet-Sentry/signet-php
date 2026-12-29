@@ -10,7 +10,7 @@ composer require signetsentry/signet
 ```php
 $signet = new \Signet\Client(getenv('SIGNET_SECRET_KEY'));
 
-$v = $signet->check(['event' => 'signup', 'email' => $email]);
+$v = $signet->check(['event' => 'signup', 'user_id' => $userId, 'email' => $email]);
 if ($v['decision'] === 'deny') { http_response_code(403); exit; }
 ```
 
@@ -24,6 +24,21 @@ Errors are `\Signet\SignetException` with `status`, `errorCode`, `param`, `reque
 retried twice by default, and every POST carries an idempotency key. Guides and the full list of calls: https://signetsentry.com/guide.
 
 Two devices under one visitor ID: `splitSessions($sessionId, $otherSessionId)`; `undoSplit($sessionId)` takes it back.
+
+## New in 2.7.0
+
+**A verification asks for the customer you name.** If you set `$verifyWorkflow`, give `check` the customer's `user_id`, `email`, `phone` and `name` as your records have them, never as
+the request says: a code is then mailed to that address, and an ID has to be in that name. Without them, somebody who took over an account passes with an address or an ID of
+their own. `stepUp($sessionId, $userId, ['email' => ..., 'phone' => ..., 'name' => ...])` takes them too, and `checkStepUp($proof, $sessionId, $userId)` accepts the verification of
+that user alone. A verification counts once without APCu too. [Step-up](https://signetsentry.com/guide/step-up)
+
+| | Starts with |
+|---|---|
+| [Safe amount](https://signetsentry.com/guide/safe-amount): how much may this account use now? | `checkAmount($userId, ['session_id' => ...])` |
+| [Company report](https://signetsentry.com/guide/company-report): find the company by its EIN | `companyReport(['ein' => ...])` |
+| [Find by photo](https://signetsentry.com/guide/verify#face-search): also from a photo of the ID, and at companies in the fraud network that share theirs | `findVerificationsByFace($reason, document: $photo, network: true)` |
+
+A zero byte in a text, which a script can put into a form, no longer makes the call fail.
 
 ## New in 2.6.0
 
@@ -69,7 +84,7 @@ and `checkIps($ips)` takes up to 100.
 | [Seller Check](https://signetsentry.com/guide/seller-check): what a marketplace has to have on file about a seller | `createSeller($reference, $email)` |
 | [In-store pickup](https://signetsentry.com/guide/store-checks#pickups): does the ID shown have the name on the order? | `createPickup($orderId, $name)` |
 
-`sendWorkflowEvent($workflowId, $runId, $event)` tells a run that waits for your shop to go on, and `scenarios('verification')` lists the
+`sendWorkflowEvent($workflowId, $runId, $event)` tells a run that waits for your server to go on, and `scenarios('verification')` lists the
 outcomes a test ID check can simulate.
 
 ## Keep the connection open
@@ -100,17 +115,19 @@ $signet->feedback(['session_id' => $sessionId, 'verified' => true, 'verified_on'
 ## Step up on review
 
 Pass the workflow (a `wf_` id) as `verifyWorkflow` (`new \Signet\Client($key, verifyWorkflow: 'wf_...')`; in PHP 7.4 it is the constructor's
-last argument) and, instead of refusing a review, ask the customer to verify. In the browser, send the request with `Signet.send` (same arguments as `fetch`): it opens the verification and sends the
+eighth argument) and, instead of refusing a review, ask the customer to verify. In the browser, send the request with `Signet.send` (same arguments as `fetch`): it opens the verification and sends the
 request again with the proof.
 
 ```php
-$v = $signet->check(['event' => 'checkout', 'user_id' => $userId]);
+$v = $signet->check(['event' => 'checkout', 'user_id' => $user->id, 'email' => $user->email, 'name' => $user->name]);
 if ($v['step_up']) {   // ask the customer to verify; the next request is 'allow', with 'verified' => true
     http_response_code(403); header('Content-Type: application/json');
     exit(json_encode($v['step_up']));
 }
 ```
 
+Give the `email` and `name` (and `phone`) as your records have them: a code is then mailed to that address, and an ID has to be in that name.
+Without them anybody passes with an address or an ID of their own. The proof counts for that `user_id` alone.
 A review whose `step_up` is `null` is one nobody could verify. `stepUp` and `checkStepUp` are the two halves, for a flow of your own.
 
 What `Signet.getResult()` returns on the page opens with `\Signet\SealedResult::open($sealed, getenv('SIGNET_RESULT_KEY'), $sessionId)`:

@@ -42,7 +42,7 @@ final class SignetException extends \RuntimeException
     }
 }
 
-/** The overall risk score: $signet->risk->create([...]). */
+/** The overall score: $signet->risk->create([...]). */
 final class Risk
 {
     /** @var callable */
@@ -54,7 +54,7 @@ final class Risk
     }
 
     /**
-     * One risk score from 0 to 100 over the results of the services you called. Name the results Signet keeps (['type' => 'session', 'id' => ...],
+     * One overall score from 0 to 100 over the results of the services you called. Name the results Signet keeps (['type' => 'session', 'id' => ...],
      * also verification, photo_proof, transaction, bank_link, recovery, run, and trusted_device with user_id) and send back the
      * others (['type' => 'email', 'decision' => ..., 'risk_score' => ...], also shield, phone, link, promo, bank). $settings: base (0.15 to 0.5)
      * and emphasis (['email' => 'low']). Returns ['risk_score' => ..., 'risk_level' => ..., 'range' => [...], 'contributions' => [...], ...].
@@ -76,7 +76,7 @@ final class Risk
 
 final class Client
 {
-    public const VERSION = '2.6.0';
+    public const VERSION = '2.7.0';
     public Risk $risk;
     private string $secretKey;
     private string $baseUrl;
@@ -91,8 +91,7 @@ final class Client
     /** How long one call may take with its retries, in seconds: check() sets it. */
     private float $all = INF;
     private ?string $verifyWorkflow;
-    /** @var array<string,float> Proofs this process accepted, until they would be too old anyway: a proof opens one request. */
-    private static array $usedProofs = [];
+    /** How long a passed verification counts, in seconds: it opens one request in that time. */
     private const PROOF_LIFE = 600;
     /** The kept connection ($reuseConnections), shared with the clones withIdempotencyKey makes; null when off. */
     private ?\stdClass $kept;
@@ -183,17 +182,20 @@ final class Client
      * for a request without a session. PHP's error log gets a line in both cases.
      * With $verifyWorkflow set, a review has 'step_up': answer the request with it (status 403, as JSON) and Signet.send in the browser
      * asks the customer to verify, then sends the request again. That one is answered 'allow' with 'verified' => true. A review whose
-     * 'step_up' is null is one nobody could verify.
+     * 'step_up' is null is one nobody could verify. Give the customer's 'user_id', 'email' and 'name' as your records have them ('name' and
+     * 'phone' are for the verification alone): it then asks for that person (see stepUp).
      */
     public function check(array $details = []): array
     {
         $text = static fn($value): string => is_string($value) ? $value : '';
         $sessionId = $text($details['session_id'] ?? null) ?: $text($_SERVER['HTTP_X_SIGNET_SESSION'] ?? null) ?: $text($_POST['signet_session_id'] ?? null);
         $answer = ['decision' => $details['fallback'] ?? 'allow', 'checked' => false, 'error' => null, 'verified' => false, 'step_up' => null];
-        unset($details['session_id'], $details['fallback']);
+        $customer = $details;
+        unset($details['session_id'], $details['fallback'], $details['phone'], $details['name']);
         $quick = $this->quick();
         $until = microtime(true) + $quick->all;
-        $known = $details + ['ip' => $_SERVER['REMOTE_ADDR'] ?? null, 'user_agent' => $_SERVER['HTTP_USER_AGENT'] ?? null];
+        $known = ['ip' => ($details['ip'] ?? null) ?: $_SERVER['REMOTE_ADDR'] ?? null,
+            'user_agent' => ($details['user_agent'] ?? null) ?: $_SERVER['HTTP_USER_AGENT'] ?? null] + $details;
         try {
             $missing = $sessionId === '' ? 'no_session' : null;
             if ($missing === null) {
@@ -214,10 +216,12 @@ final class Client
                 return ['decision' => self::DECISIONS[$least], 'checked' => true, 'error' => $missing] + $said + $answer;
             }
             if ($answer['decision'] === 'review' && $this->verifyWorkflow !== null && $this->verifyWorkflow !== '') {
-                if ($quick->checkStepUp($text($_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null), $sessionId)) {
+                $userId = (string)($details['user_id'] ?? '');
+                $userId = $userId !== '' ? $userId : (string)($answer['user_id'] ?? '');   // the answer has the one derived from an email
+                if ($quick->checkStepUp($text($_SERVER['HTTP_X_SIGNET_VERIFICATION'] ?? null), $sessionId, $userId)) {
                     $answer = ['decision' => 'allow', 'verified' => true] + $answer;
                 } else {
-                    $answer['step_up'] = $quick->stepUp($sessionId, $details['user_id'] ?? null)->toProblem();
+                    $answer['step_up'] = $quick->stepUp($sessionId, $userId === '' ? null : $userId, $customer)->toProblem();
                 }
             }
         } catch (\Throwable $e) {
@@ -339,6 +343,20 @@ final class Client
         return $this->send('POST', '/v1/checks/promo', array_filter(array_merge(['campaign' => $campaign], $options), static fn($v) => $v !== null));
     }
 
+    /**
+     * Signet Safe amount: how much may this account use now? $userId is your ID of the customer's account. Options: session_id (the visit it was
+     * made in), email, phone (with country when it has no country code), payment_hash. Ask when an account is made, and again before it uses more.
+     * Returns ['amount' => ..., 'currency' => ..., 'amount_with_id_check' => ..., 'summary' => ..., 'reason_codes' => [...]]: amount is the most the account
+     * should have open with you at one time.
+     */
+    public function checkAmount(string $userId, array $options = []): array
+    {
+        if ($userId === '') {
+            throw new \InvalidArgumentException('Signet: userId is required');
+        }
+        return $this->send('POST', '/v1/checks/amount', array_filter(array_merge(['user_id' => $userId], $options), static fn($v) => $v !== null));
+    }
+
     /** Undo a recorded redemption (the order was cancelled or refunded). */
     public function promoUndo(int $redemptionId): array
     {
@@ -364,7 +382,7 @@ final class Client
     }
 
     /**
-     * In-store pickup: tell your shop who will collect an order. Staff look $orderId up on their phone; $name is the first and last name of who
+     * In-store pickup: tell your store who will collect an order. Staff look $orderId up on their phone; $name is the first and last name of who
      * collects it. Options: user_id, minimum_age (13 to 99), metadata. Sending the same order again changes it.
      */
     public function createPickup(string $orderId, string $name, array $options = []): array
@@ -454,7 +472,7 @@ final class Client
         return $this->send('DELETE', self::idPath('/v1/signed-pdfs', $signedPdfId), null);
     }
 
-    /** Is this PDF as Signet signed it? $file: its bytes, up to 10 MB. status: genuine, changed, canceled, other_signer or not_signed. */
+    /** Is this PDF as Signet signed it? $file: its bytes, up to 11 MB. status: genuine, changed, canceled, other_signer or not_signed. */
     public function checkPdf(string $file): array
     {
         self::required($file, 'file');
@@ -634,7 +652,7 @@ final class Client
         return $this->send('POST', '/v1/businesses/verify', self::given($fields));
     }
 
-    /** What public records say about one US company. Fields: name, state, city, postal_code, registration_number. */
+    /** What public records say about one US company. Fields: name, state, city, postal_code, registration_number, ein. */
     public function companyReport(array $fields): array
     {
         return $this->send('POST', '/v1/company-reports', self::companyFields($fields));
@@ -648,8 +666,8 @@ final class Client
 
     private static function companyFields(array $fields): array
     {
-        if (empty($fields['name']) && empty($fields['registration_number'])) {
-            throw new \InvalidArgumentException('Signet: name or registration_number is required');
+        if (empty($fields['name']) && empty($fields['registration_number']) && empty($fields['ein'])) {
+            throw new \InvalidArgumentException('Signet: name, registration_number or ein is required');
         }
         return self::given($fields);
     }
@@ -1498,19 +1516,21 @@ final class Client
     }
 
     /**
-     * Find a person's past verifications, in your own account only. Turn on face_search in your ID Verification settings first; only people who
-     * agreed to it are searched. Give $image (the bytes of a JPEG, PNG or WebP with one clear face) or $verificationId, and $reason, which your
-     * audit log keeps. A match is a lead for a person to check, never a decision.
+     * Find a person's past verifications, in your own account. Turn on face_search in your ID Verification settings first; only people who
+     * agreed to it are searched. Give $image (the bytes of a JPEG, PNG or WebP with one clear face), $document (a photo of the back of an ID card
+     * or of a passport's photo page) or both, or $verificationId alone; and $reason, which your audit log keeps. $network also looks at the
+     * companies in the fraud network that share their verifications, once network_search is on. A match is a lead for a person to check, never a decision.
      */
-    public function findVerificationsByFace(string $reason, ?string $image = null, ?string $verificationId = null): array
+    public function findVerificationsByFace(string $reason, ?string $image = null, ?string $verificationId = null, ?string $document = null, bool $network = false): array
     {
         if (trim($reason) === '') {
             throw new \InvalidArgumentException('Signet: reason is required');
         }
-        if (($image ?? '') === '' xor ($verificationId ?? '') !== '') {
-            throw new \InvalidArgumentException('Signet: give an image or a verification id, one of them');
+        $photos = array_map('base64_encode', array_filter(['image' => $image ?? '', 'document' => $document ?? ''], static fn ($p) => $p !== ''));
+        if (($photos === []) xor ($verificationId ?? '') !== '') {
+            throw new \InvalidArgumentException('Signet: give an image, a document or both, or a verification id alone');
         }
-        return $this->send('POST', '/v1/verifications/face-searches', ($image ?? '') !== '' ? ['image' => base64_encode($image), 'reason' => $reason] : ['verification_id' => $verificationId, 'reason' => $reason]);
+        return $this->send('POST', '/v1/verifications/face-searches', ($photos ?: ['verification_id' => $verificationId]) + ['reason' => $reason] + ($network ? ['network' => true] : []));
     }
 
     /**
@@ -1584,7 +1604,7 @@ final class Client
     }
 
     /**
-     * One report (summary, risk, devices, network, accounts, review, quality, verification, workflows or usage) with its numbers, insights
+     * One report (summary, risk, devices, network, accounts, review, quality, verification, age, capture, workflows or usage) with its numbers, insights
      * and tables. Filters: range ('24h', '7d', '30d', '90d') or from and to, compare, granularity, tz_offset, event_type, profile, decision,
      * country (workflow_id and link instead for the workflows report); table (that table only).
      */
@@ -1930,22 +1950,25 @@ final class Client
     }
 
     /**
-     * Ask the customer to complete the $verifyWorkflow workflow, bound to this device session (the proof is only good for the same session).
+     * Ask the customer to complete the $verifyWorkflow workflow, bound to this device session and user (the proof is only good for them).
+     * $customer: ['email' => ..., 'phone' => ..., 'name' => ...] as your records have them, not as this request says. A code is then mailed
+     * to that address, and an ID has to be in that name; without them anybody passes with an address or an ID of their own.
      * Answer the request with the result's toProblem(): see StepUp.
      */
-    public function stepUp(string $sessionId, ?string $userId = null): StepUp
+    public function stepUp(string $sessionId, ?string $userId = null, array $customer = []): StepUp
     {
         self::required($sessionId, 'session id');
-        $run = $this->startWorkflow($this->verifyWorkflow(), ['session_id' => $sessionId, 'user_id' => $userId, 'reference' => 'step_up']);
+        $run = $this->startWorkflow($this->verifyWorkflow(), ['session_id' => $sessionId, 'user_id' => $userId, 'email' => $customer['email'] ?? null,
+            'phone' => $customer['phone'] ?? null, 'name' => $customer['name'] ?? null, 'reference' => 'step_up']);
         return new StepUp((string)$run['client_token'], (string)$run['url']);
     }
 
     /**
      * True when $proof (the X-Signet-Verification header) is a verification of $verifyWorkflow that this device session completed and
-     * passed in the last 10 minutes, and that this server has not accepted before. Otherwise answer with a new stepUp.
-     * With APCu enabled the accepted proofs are shared by the server's PHP workers; without it, by one PHP process.
+     * passed in the last 10 minutes, and that this server has not accepted before. $userId: whom you gave stepUp; the proof of another
+     * user is then none. Otherwise answer with a new stepUp.
      */
-    public function checkStepUp(?string $proof, ?string $sessionId): bool
+    public function checkStepUp(?string $proof, ?string $sessionId, ?string $userId = null): bool
     {
         if ($sessionId === null || $sessionId === '' || $proof === null || preg_match('/^ws_[A-Za-z0-9]{8,64}$/D', $proof) !== 1) {
             return false;
@@ -1963,6 +1986,12 @@ final class Client
             || ($run['device_session_id'] ?? null) !== $sessionId || !is_string($run['completed_at'] ?? null)) {
             return false;
         }
+        if ($userId !== null && $userId !== '') {
+            preg_match('/^.{0,128}/us', trim((string)json_decode(self::json($userId))), $kept);   // as the API keeps it
+            if (($run['user_id'] ?? '') !== $kept[0]) {
+                return false;
+            }
+        }
         try {
             $at = (float)(new \DateTimeImmutable($run['completed_at'], new \DateTimeZone('UTC')))->format('U.u');
         } catch (\Exception $e) {
@@ -1975,20 +2004,31 @@ final class Client
         return self::firstUse($proof, $at + self::PROOF_LIFE, $now);
     }
 
+    /**
+     * PHP forgets everything when a request ends: the workers of a server remember an accepted proof together with APCu, or without it
+     * as an empty file in the temp folder, which only the first to take the proof can make.
+     */
     private static function firstUse(string $proof, float $until, float $now): bool
     {
         if (function_exists('apcu_add') && function_exists('apcu_enabled') && apcu_enabled()) {
             return apcu_add('signet.step_up.' . $proof, 1, max(1, (int)ceil($until - $now)));
         }
-        foreach (self::$usedProofs as $old => $end) {
-            if ($end < $now) {
-                unset(self::$usedProofs[$old]);
+        $files = sys_get_temp_dir() . '/signet-step-up-';
+        foreach (glob($files . '*') ?: [] as $old) {
+            if ((int)@filemtime($old) < $now - self::PROOF_LIFE) {
+                @unlink($old);
             }
         }
-        if (isset(self::$usedProofs[$proof])) {
-            return false;
+        $mine = $files . hash('sha256', $proof);
+        $made = @fopen($mine, 'x');
+        if ($made === false) {
+            if (@file_exists($mine)) {
+                return false;
+            }
+            error_log('Signet: APCu is off and ' . sys_get_temp_dir() . ' cannot be written, so a verification is accepted again until its 10 minutes are over');
+            return true;
         }
-        self::$usedProofs[$proof] = $until;
+        fclose($made);
         return true;
     }
 
@@ -2007,7 +2047,7 @@ final class Client
     }
 
     /**
-     * Tell a run that waits at the "Wait for your shop" step that something happened. $event: the name in the step's settings, such as
+     * Tell a run that waits at the "Wait for your server" step that something happened. $event: the name in the step's settings, such as
      * payment_received. $decision: allow (when left out) or deny, which fails the step.
      */
     public function sendWorkflowEvent(string $workflowId, string $runId, string $event, ?string $decision = null): array
@@ -2181,9 +2221,8 @@ final class Client
         if ($requestId !== null) {
             $headers[] = 'X-Request-Id: ' . $requestId;
         }
-        // An empty body, and an empty value of a field that holds an object, has to be {}, not []. The visitor writes the User-Agent, and may
-        // write bytes that are not UTF-8: they are replaced.
-        $payload = $body === null ? null : json_encode($body === [] ? new \stdClass() : self::objects($body), JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+        // An empty body, and an empty value of a field that holds an object, has to be {}, not [].
+        $payload = $body === null ? null : self::json($body === [] ? new \stdClass() : self::objects($body));
         $answer = $this->transport
             ? ($this->transport)($method, $this->baseUrl . $path, $headers, $payload)
             : $this->http($method, $this->baseUrl . $path, $headers, $payload, $timeout);
@@ -2253,6 +2292,17 @@ final class Client
             }
         }
         return $body;
+    }
+
+    /**
+     * $value as JSON. A visitor writes the User-Agent and what is in a form, and may put bytes there that are not UTF-8, or a zero byte,
+     * which is no text the API takes: they are replaced.
+     */
+    private static function json($value): string
+    {
+        $json = json_encode($value, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+        return strpos($json, '\u0000') === false ? $json
+            : (string)preg_replace_callback('/\\\\(?:u0000|.)/s', static fn(array $m): string => $m[0] === '\u0000' ? '\ufffd' : $m[0], $json);
     }
 
     /** curl_close does nothing from PHP 8.0 and is deprecated from 8.5; PHP 7.4 still needs it. */
